@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 use crate::common::{self, ArtifactFacts};
 use crate::error::{EucliReleaseError, Result};
-use crate::manifest::{ManifestFacts, MANIFEST_FILE_NAME};
-use crate::packager::{read_app_manifest_for_pack, unpack_zip_safe, DIST_DIR_NAME};
+use crate::manifest::{self, ManifestFacts, MANIFEST_FILE_NAME};
+use crate::packager::{unpack_zip_safe, DIST_DIR_NAME};
 
 /// Reserved directory name that must not appear in a store package.
 const RESERVED_DATA_DIR_NAME: &str = "data";
@@ -117,7 +117,8 @@ pub fn verify_store_package(
     zip_path: Option<&Path>,
     catalog_path: Option<&Path>,
 ) -> Result<VerifyResult> {
-    let (protocol_dir, manifest) = read_app_manifest_for_pack(app_dir)?;
+    let protocol_dir = manifest::locate_protocol_dir(app_dir)?;
+    let manifest = manifest::load_manifest_facts(&protocol_dir)?;
     let version = common::read_version(app_dir, &manifest.version_source)?;
 
     let target_zip = match zip_path {
@@ -161,7 +162,10 @@ pub fn verify_store_package(
     ));
 
     if temp_dir.path().join(RESERVED_DATA_DIR_NAME).exists()
-        && !is_reserved_name_exempted(&manifest, RESERVED_DATA_DIR_NAME)
+        && !manifest::is_reserved_name_exempted(
+            &manifest.reserved_name_exemptions,
+            RESERVED_DATA_DIR_NAME,
+        )
     {
         return Err(EucliReleaseError::Verification(format!(
             "store package must not contain the reserved data directory: {RESERVED_DATA_DIR_NAME}"
@@ -341,13 +345,6 @@ fn normalize_packaged_commands(value: Option<&Value>) -> Value {
 
 fn is_non_empty_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-}
-
-fn is_reserved_name_exempted(manifest: &ManifestFacts, name: &str) -> bool {
-    manifest
-        .reserved_name_exemptions
-        .iter()
-        .any(|exemption| exemption.name == name)
 }
 
 fn verify_catalog_entry(

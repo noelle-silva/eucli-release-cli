@@ -1,6 +1,5 @@
 //! Store package builder: deterministic archive ZIP and exploded overlay.
 
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,19 +11,16 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::common;
 use crate::error::{EucliReleaseError, Result};
-use crate::manifest::{
-    AppCommand, ManifestFacts, ReservedNameExemption, APP_TYPE_DESKTOP, APP_TYPE_SERVICE,
-    MANIFEST_FILE_NAME,
-};
+use crate::manifest::{self, AppCommand, ManifestFacts, MANIFEST_FILE_NAME};
 
 /// Protocol subdirectory holding `fw-app.json` inside an app directory.
+/// Tests build fixtures with it; production code resolves it through
+/// [`crate::manifest::locate_protocol_dir`].
+#[cfg(test)]
 pub(crate) const PROTOCOL_DIR_NAME: &str = ".fast-window-dev-protocol";
 
 /// Default output directory for packaged store artifacts.
 pub(crate) const DIST_DIR_NAME: &str = "dist";
-
-/// Maximum command title length accepted by the manifest protocol.
-const COMMAND_TITLE_MAX_LENGTH: usize = 80;
 
 /// Output form of a store package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +134,8 @@ pub fn pack_store_package(
     form: PackageForm,
     out_dir: Option<&Path>,
 ) -> Result<PackResult> {
-    let (protocol_dir, manifest) = read_app_manifest_for_pack(app_dir)?;
+    let protocol_dir = manifest::locate_protocol_dir(app_dir)?;
+    let manifest = manifest::load_manifest_facts(&protocol_dir)?;
     let version = common::read_version(app_dir, &manifest.version_source)?;
 
     let icon_source = app_dir.join(&manifest.icon);
@@ -182,29 +179,6 @@ pub fn pack_store_package(
             })
         }
     }
-}
-
-/// Reads the source app manifest and its protocol directory for packaging.
-///
-/// This self-contained reader mirrors the manifest rules T06 depends on so the
-/// packager and verifier stay testable before [`crate::manifest`] loaders land;
-/// T07 replaces it with `manifest::locate_protocol_dir` + `load_manifest_facts`.
-pub(crate) fn read_app_manifest_for_pack(app_dir: &Path) -> Result<(PathBuf, ManifestFacts)> {
-    let protocol_dir = locate_protocol_dir(app_dir)?;
-    let manifest_path = protocol_dir.join(MANIFEST_FILE_NAME);
-    let text = fs::read_to_string(&manifest_path).map_err(|error| {
-        EucliReleaseError::Manifest(format!(
-            "read manifest {}: {error}",
-            manifest_path.display()
-        ))
-    })?;
-    let raw: Value = serde_json::from_str(&text).map_err(|error| {
-        EucliReleaseError::Manifest(format!(
-            "parse manifest {}: {error}",
-            manifest_path.display()
-        ))
-    })?;
-    Ok((protocol_dir, parse_manifest_facts(&raw)?))
 }
 
 /// Store manifest written into a packaged artifact.
@@ -396,190 +370,6 @@ fn write_store_manifest(
     let path = package_root.join(MANIFEST_FILE_NAME);
     fs::write(&path, format!("{json}\n"))
         .map_err(|source| io_error(format!("write manifest {}", path.display()), source))
-}
-
-fn locate_protocol_dir(app_dir: &Path) -> Result<PathBuf> {
-    let nested = app_dir.join(PROTOCOL_DIR_NAME);
-    if nested.join(MANIFEST_FILE_NAME).is_file() {
-        return Ok(nested);
-    }
-    if app_dir.join(MANIFEST_FILE_NAME).is_file() {
-        return Ok(app_dir.to_path_buf());
-    }
-    Err(EucliReleaseError::Manifest(format!(
-        "no {MANIFEST_FILE_NAME} found in {} or {}",
-        app_dir.display(),
-        nested.display()
-    )))
-}
-
-fn parse_manifest_facts(raw: &Value) -> Result<ManifestFacts> {
-    let manifest = raw
-        .as_object()
-        .ok_or_else(|| manifest_error("manifest must be a JSON object"))?;
-
-    let app_type = required_string(manifest.get("type"), "type")?;
-    if app_type != APP_TYPE_DESKTOP && app_type != APP_TYPE_SERVICE {
-        return Err(manifest_error(format!(
-            "manifest type must be {APP_TYPE_DESKTOP} or {APP_TYPE_SERVICE}: {app_type}"
-        )));
-    }
-
-    let id = required_string(manifest.get("id"), "id")?;
-    if !common::is_safe_id(&id) {
-        return Err(manifest_error(format!(
-            "manifest id is not a safe identifier: {id}"
-        )));
-    }
-
-    let package = manifest
-        .get("package")
-        .and_then(Value::as_object)
-        .ok_or_else(|| manifest_error("manifest package must be a JSON object"))?;
-
-    let executable = manifest_relative_path(
-        package.get("windowsExecutable"),
-        "package.windowsExecutable",
-    )?;
-    if !executable.to_ascii_lowercase().ends_with(".exe") {
-        return Err(manifest_error(format!(
-            "manifest package.windowsExecutable must end with .exe: {executable}"
-        )));
-    }
-
-    let icon = manifest_relative_path(package.get("icon"), "package.icon")?;
-    let lower_icon = icon.to_ascii_lowercase();
-    if !lower_icon.ends_with(".png") && !lower_icon.ends_with(".svg") {
-        return Err(manifest_error(format!(
-            "manifest package.icon must be a .png or .svg file: {icon}"
-        )));
-    }
-
-    // Desktop apps carry no service key at all; service apps must carry a raw
-    // JSON object that is forwarded into the store manifest unchanged.
-    let service = if app_type == APP_TYPE_DESKTOP {
-        if manifest.contains_key("service") {
-            return Err(manifest_error(
-                "manifest type desktop-app must not declare a service",
-            ));
-        }
-        None
-    } else {
-        let service = manifest
-            .get("service")
-            .ok_or_else(|| manifest_error("manifest type service-app must declare service"))?;
-        if !service.is_object() {
-            return Err(manifest_error("manifest service must be a JSON object"));
-        }
-        Some(service.clone())
-    };
-
-    Ok(ManifestFacts {
-        app_type,
-        id,
-        name: required_string(manifest.get("name"), "name")?,
-        description: required_string(manifest.get("description"), "description")?,
-        version_source: manifest_relative_path(manifest.get("versionSource"), "versionSource")?,
-        executable,
-        icon,
-        service,
-        commands: parse_commands(manifest.get("commands"))?,
-        reserved_name_exemptions: parse_reserved_name_exemptions(
-            manifest.get("reservedNameExemptions"),
-        )?,
-    })
-}
-
-fn parse_commands(value: Option<&Value>) -> Result<Vec<AppCommand>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let items = value
-        .as_array()
-        .ok_or_else(|| manifest_error("manifest commands must be an array"))?;
-
-    let mut commands = Vec::with_capacity(items.len());
-    let mut seen = HashSet::new();
-    for (index, item) in items.iter().enumerate() {
-        let prefix = format!("commands[{index}]");
-        let command = item
-            .as_object()
-            .ok_or_else(|| manifest_error(format!("manifest {prefix} must be an object")))?;
-        let id = required_string(command.get("id"), &format!("{prefix}.id"))?;
-        let title = required_string(command.get("title"), &format!("{prefix}.title"))?;
-        if !common::is_safe_id(&id) {
-            return Err(manifest_error(format!(
-                "manifest {prefix}.id is not a safe identifier: {id}"
-            )));
-        }
-        if !seen.insert(id.clone()) {
-            return Err(manifest_error(format!(
-                "manifest {prefix}.id is duplicated: {id}"
-            )));
-        }
-        if title.chars().count() > COMMAND_TITLE_MAX_LENGTH {
-            return Err(manifest_error(format!(
-                "manifest {prefix}.title must be at most {COMMAND_TITLE_MAX_LENGTH} characters"
-            )));
-        }
-        commands.push(AppCommand { id, title });
-    }
-    Ok(commands)
-}
-
-fn parse_reserved_name_exemptions(value: Option<&Value>) -> Result<Vec<ReservedNameExemption>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let items = value
-        .as_array()
-        .ok_or_else(|| manifest_error("manifest reservedNameExemptions must be an array"))?;
-
-    let mut exemptions = Vec::with_capacity(items.len());
-    let mut seen = HashSet::new();
-    for (index, item) in items.iter().enumerate() {
-        let prefix = format!("reservedNameExemptions[{index}]");
-        let exemption = item
-            .as_object()
-            .ok_or_else(|| manifest_error(format!("manifest {prefix} must be an object")))?;
-        let name = required_string(exemption.get("name"), &format!("{prefix}.name"))?;
-        let reason = required_string(exemption.get("reason"), &format!("{prefix}.reason"))?;
-        if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-            return Err(manifest_error(format!(
-                "manifest {prefix}.name must be a single directory name: {name}"
-            )));
-        }
-        if !seen.insert(name.clone()) {
-            return Err(manifest_error(format!(
-                "manifest {prefix}.name is duplicated: {name}"
-            )));
-        }
-        exemptions.push(ReservedNameExemption { name, reason });
-    }
-    Ok(exemptions)
-}
-
-fn required_string(value: Option<&Value>, field: &str) -> Result<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| manifest_error(format!("manifest {field} must be a non-empty string")))
-}
-
-fn manifest_relative_path(value: Option<&Value>, field: &str) -> Result<String> {
-    common::normalize_relative_path(&required_string(value, field)?, field)
-}
-
-fn manifest_error(message: impl Into<String>) -> EucliReleaseError {
-    EucliReleaseError::Manifest(message.into())
 }
 
 fn file_name_of(path: &Path) -> String {
