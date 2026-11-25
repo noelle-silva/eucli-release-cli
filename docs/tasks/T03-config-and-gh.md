@@ -70,8 +70,9 @@ Implement `src/config.rs` and `src/gh.rs` completely according to `docs/ARCHITEC
 ```powershell
 cargo test config
 cargo test gh
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
+Note: annotate `put_repo_file` in `GhRunner` (and its impl) with `#[allow(clippy::too_many_arguments)]` so `clippy -D warnings` passes cleanly.
 All tests MUST pass with zero warnings in `src/config.rs` and `src/gh.rs`.
 
 ## Git Commit
