@@ -1,0 +1,6 @@
+/target/
+.worktrees/
+*.log
+.env
+.env.local
+config.toml
