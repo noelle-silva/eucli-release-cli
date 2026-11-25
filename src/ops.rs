@@ -75,15 +75,24 @@ pub struct UnpublishResult {
 /// Resolves an app directory through `eucli-run path <app_id>`.
 ///
 /// `EUCLI_RUN_BIN` overrides the executable, which keeps tests and alternative
-/// installations independent of `PATH`.
+/// installations independent of `PATH`. The executable is resolved to a real
+/// file first so Windows `.cmd`/`.bat` shims work.
 pub fn resolve_app_dir_via_eucli_run(app_id: &str) -> Result<PathBuf> {
     let app_id = require_safe_id(app_id, "app id")?;
     let executable = eucli_run_executable();
     let context = format!(
         "run `{executable} path {app_id}` (set {EUCLI_RUN_BIN_ENV} to override the executable)"
     );
+    let resolved =
+        common::resolve_executable_in_path(&executable).ok_or_else(|| EucliReleaseError::Io {
+            context: context.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("`{executable}` does not resolve to an executable file"),
+            ),
+        })?;
 
-    let output = Command::new(&executable)
+    let output = Command::new(&resolved)
         .args(["path", app_id])
         .output()
         .map_err(|source| EucliReleaseError::Io { context, source })?;

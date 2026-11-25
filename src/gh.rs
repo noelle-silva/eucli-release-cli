@@ -10,7 +10,14 @@ use std::process::{Command, Output, Stdio};
 use base64::Engine as _;
 use serde_json::Value;
 
+use crate::common;
 use crate::error::{EucliReleaseError, Result};
+
+/// Environment variable overriding the `gh` executable (name or explicit path).
+const EUCLI_RELEASE_GH_BIN_ENV: &str = "EUCLI_RELEASE_GH_BIN";
+
+/// Program name used when no executable override is configured.
+const GH_PROGRAM: &str = "gh";
 
 /// Page size used while walking release assets.
 const ASSETS_PAGE_SIZE: usize = 100;
@@ -467,7 +474,13 @@ fn rollback_created_release<R: GhRunner>(
 
 /// Runs `gh`, optionally feeding bytes to its stdin, and captures its output.
 fn run_gh(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output> {
-    let mut command = Command::new("gh");
+    let program = gh_program();
+    let resolved = common::resolve_executable_in_path(&program).ok_or_else(|| {
+        EucliReleaseError::Gh(
+            "gh CLI not found in PATH; install GitHub CLI and run `gh auth login`".to_string(),
+        )
+    })?;
+    let mut command = Command::new(&resolved);
     command
         .args(args)
         .stdout(Stdio::piped())
@@ -481,7 +494,10 @@ fn run_gh(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output> {
         ErrorKind::NotFound => EucliReleaseError::Gh(
             "gh CLI not found in PATH; install GitHub CLI and run `gh auth login`".to_string(),
         ),
-        _ => EucliReleaseError::Gh(format!("failed to launch gh CLI: {error}")),
+        _ => EucliReleaseError::Gh(format!(
+            "failed to launch gh CLI ({}): {error}",
+            resolved.display()
+        )),
     })?;
     if let Some(bytes) = stdin_bytes {
         let mut stdin = child.stdin.take().ok_or_else(|| {
@@ -499,6 +515,18 @@ fn run_gh(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output> {
     child
         .wait_with_output()
         .map_err(|error| EucliReleaseError::Gh(format!("failed to wait for gh CLI: {error}")))
+}
+
+/// Returns the configured `gh` program name or explicit path.
+///
+/// `EUCLI_RELEASE_GH_BIN` takes precedence when it is non-empty after trimming;
+/// otherwise the plain `gh` program name is resolved through `PATH`.
+fn gh_program() -> String {
+    std::env::var(EUCLI_RELEASE_GH_BIN_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| GH_PROGRAM.to_string())
 }
 
 fn output_text(output: &Output) -> String {
@@ -989,6 +1017,52 @@ mod tests {
             .calls
             .iter()
             .any(|call| call.starts_with("delete_release:")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_gh_spawns_cmd_shim_with_query_arguments_and_piped_stdin() {
+        use std::fs;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("gh shim.cmd");
+        fs::write(
+            &shim,
+            "@echo off\r\nset \"INPUT=\"\r\nset /p INPUT=\r\necho ARGS:%*\r\necho INPUT:%INPUT%\r\n",
+        )
+        .unwrap();
+        std::env::set_var(EUCLI_RELEASE_GH_BIN_ENV, &shim);
+
+        let output = run_gh(
+            &[
+                "api",
+                "repos/owner/repo/contents/catalog.json?ref=main",
+                "-f",
+                "state=open",
+            ],
+            Some(b"line-from-stdin\n"),
+        );
+
+        std::env::remove_var(EUCLI_RELEASE_GH_BIN_ENV);
+        let output = output.expect("the .cmd shim should spawn and exit");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("repos/owner/repo/contents/catalog.json?ref=main"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("state=open"), "{stdout}");
+        assert!(stdout.contains("INPUT:line-from-stdin"), "{stdout}");
     }
 
     #[test]

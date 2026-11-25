@@ -1,8 +1,8 @@
 //! Shared value rules: safe ids, strict SemVer, safe relative paths, hashing,
-//! version reading, catalog icons and artifact facts.
+//! version reading, catalog icons, artifact facts and executable lookup.
 //!
 //! These rules are the single source of truth used by the manifest, catalog,
-//! packager and verify modules.
+//! packager, verify, gh and ops modules.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -245,6 +245,81 @@ pub fn now_rfc3339_utc() -> String {
 /// Renders a release tag template, replacing `{id}` and `{version}`.
 pub fn render_tag(template: &str, id: &str, version: &str) -> String {
     template.replace("{id}", id).replace("{version}", version)
+}
+
+/// Resolves an executable program to a concrete file.
+///
+/// `program` may be an explicit path (absolute or containing a `/` or `\`
+/// separator), in which case that file is used directly. Otherwise every
+/// directory in `PATH` is searched in order.
+///
+/// On Windows the `.exe`, `.cmd` and `.bat` extensions are probed in that
+/// order, so shims installed by tools such as Scoop or npm resolve even though
+/// `Command::new` alone only launches `.exe` images.
+pub fn resolve_executable_in_path(program: &str) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    resolve_executable_in_dirs(program, &dirs)
+}
+
+/// Testable core of [`resolve_executable_in_path`]: searches `dirs` instead of
+/// the process `PATH`.
+fn resolve_executable_in_dirs(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.is_absolute() || has_path_separator(program) {
+        return resolve_explicit_executable(candidate);
+    }
+    dirs.iter()
+        .find_map(|dir| resolve_program_in_dir(dir, program))
+}
+
+/// Resolves an explicit program path, probing the Windows executable
+/// extensions when the path has none.
+fn resolve_explicit_executable(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if candidate.extension().is_none() {
+            return windows_extension_candidates(candidate).find(|path| path.is_file());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_program_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+    let candidate = dir.join(program);
+    if candidate.extension().is_some() {
+        return candidate.is_file().then_some(candidate);
+    }
+    for extension in ["exe", "cmd", "bat"] {
+        let path = candidate.with_extension(extension);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(not(windows))]
+fn resolve_program_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+    let candidate = dir.join(program);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Yields `candidate.exe`, `candidate.cmd` and `candidate.bat` in probe order.
+#[cfg(windows)]
+fn windows_extension_candidates(candidate: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["exe", "cmd", "bat"]
+        .into_iter()
+        .map(|extension| candidate.with_extension(extension))
+}
+
+fn has_path_separator(program: &str) -> bool {
+    program.contains(['/', '\\'])
 }
 
 fn is_strict_semver_segment(segment: &str) -> bool {
@@ -703,5 +778,147 @@ mod tests {
             "app/1.2.3/app"
         );
         assert_eq!(render_tag("static-tag", "app", "1.2.3"), "static-tag");
+    }
+
+    #[test]
+    fn resolve_executable_in_path_accepts_existing_explicit_path() {
+        let dir = tempdir().unwrap();
+        let executable = dir.path().join("tool");
+        write_file(&executable, b"");
+
+        assert_eq!(
+            resolve_executable_in_path(executable.to_str().unwrap()),
+            Some(executable)
+        );
+    }
+
+    #[test]
+    fn resolve_executable_in_path_rejects_missing_explicit_path() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing-tool");
+
+        assert_eq!(resolve_executable_in_path(missing.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn resolve_executable_in_dirs_returns_none_when_program_is_absent() {
+        let dir = tempdir().unwrap();
+
+        assert_eq!(
+            resolve_executable_in_dirs("missing-tool", &[dir.path().to_path_buf()]),
+            None
+        );
+        assert_eq!(resolve_executable_in_dirs("missing-tool", &[]), None);
+    }
+
+    #[test]
+    fn resolve_executable_in_dirs_searches_directories_in_order() {
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let program = if cfg!(windows) { "tool.cmd" } else { "tool" };
+        let executable = second.path().join(program);
+        write_file(&executable, b"");
+
+        assert_eq!(
+            resolve_executable_in_dirs(
+                "tool",
+                &[first.path().to_path_buf(), second.path().to_path_buf()]
+            ),
+            Some(executable)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_executable_in_dirs_matches_plain_program_on_unix() {
+        let dir = tempdir().unwrap();
+        let executable = dir.path().join("tool");
+        write_file(&executable, b"");
+
+        assert_eq!(
+            resolve_executable_in_dirs("tool", &[dir.path().to_path_buf()]),
+            Some(executable)
+        );
+        assert_eq!(
+            resolve_executable_in_dirs("tool.cmd", &[dir.path().to_path_buf()]),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_executable_in_dirs_finds_cmd_shim() {
+        let dir = tempdir().unwrap();
+        let shim = dir.path().join("gh.cmd");
+        write_file(&shim, b"@echo off\r\n");
+
+        assert_eq!(
+            resolve_executable_in_dirs("gh", &[dir.path().to_path_buf()]),
+            Some(shim)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_executable_in_dirs_prefers_exe_over_cmd() {
+        let dir = tempdir().unwrap();
+        write_file(&dir.path().join("gh.exe"), b"exe");
+        write_file(&dir.path().join("gh.cmd"), b"cmd");
+
+        assert_eq!(
+            resolve_executable_in_dirs("gh", &[dir.path().to_path_buf()]),
+            Some(dir.path().join("gh.exe"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_executable_in_dirs_probes_exe_cmd_bat_in_order() {
+        let dir = tempdir().unwrap();
+        write_file(&dir.path().join("gh.bat"), b"bat");
+        write_file(&dir.path().join("gh.cmd"), b"cmd");
+
+        assert_eq!(
+            resolve_executable_in_dirs("gh", &[dir.path().to_path_buf()]),
+            Some(dir.path().join("gh.cmd"))
+        );
+
+        fs::remove_file(dir.path().join("gh.cmd")).unwrap();
+        assert_eq!(
+            resolve_executable_in_dirs("gh", &[dir.path().to_path_buf()]),
+            Some(dir.path().join("gh.bat"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_executable_in_dirs_honours_explicit_extension() {
+        let dir = tempdir().unwrap();
+        let shim = dir.path().join("gh.cmd");
+        write_file(&shim, b"@echo off\r\n");
+        write_file(&dir.path().join("gh.exe"), b"exe");
+
+        assert_eq!(
+            resolve_executable_in_dirs("gh.cmd", &[dir.path().to_path_buf()]),
+            Some(shim)
+        );
+        assert_eq!(
+            resolve_executable_in_dirs("gh.bat", &[dir.path().to_path_buf()]),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_executable_in_path_probes_cmd_for_explicit_path_without_extension() {
+        let dir = tempdir().unwrap();
+        let shim = dir.path().join("gh.cmd");
+        write_file(&shim, b"@echo off\r\n");
+        let extensionless = dir.path().join("gh");
+
+        assert_eq!(
+            resolve_executable_in_path(extensionless.to_str().unwrap()),
+            Some(shim)
+        );
     }
 }

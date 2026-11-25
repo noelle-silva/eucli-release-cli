@@ -361,9 +361,7 @@ fn commands_fact(value: Option<&Value>) -> Result<Vec<AppCommand>> {
             return Err(manifest_error(format!("{field}.id is invalid: {id}")));
         }
         if !seen.insert(id.clone()) {
-            return Err(manifest_error(format!(
-                "{field}.id is duplicated: {id}"
-            )));
+            return Err(manifest_error(format!("{field}.id is duplicated: {id}")));
         }
         let title = required_text(object.get("title"), &format!("{field}.title"))?;
         if title.chars().count() > COMMAND_TITLE_MAX_CHARS {
@@ -794,10 +792,7 @@ mod tests {
 
         let mut raw = desktop_manifest();
         raw["reservedNameExemptions"] = json!([{ "name": "data" }]);
-        assert_manifest_error_contains(
-            &raw,
-            "reservedNameExemptions[0].reason must not be empty",
-        );
+        assert_manifest_error_contains(&raw, "reservedNameExemptions[0].reason must not be empty");
     }
 
     #[test]

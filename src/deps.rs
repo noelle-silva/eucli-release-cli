@@ -110,9 +110,10 @@ pub fn read_crate_versions(cargo_lock_path: &Path) -> Result<BTreeMap<String, St
 
     let mut versions = BTreeMap::new();
     for block in text.split("[[package]]") {
-        if let (Some(name), Some(version)) =
-            (find_lock_field(block, "name"), find_lock_field(block, "version"))
-        {
+        if let (Some(name), Some(version)) = (
+            find_lock_field(block, "name"),
+            find_lock_field(block, "version"),
+        ) {
             versions.entry(name).or_insert(version);
         }
     }
@@ -312,9 +313,9 @@ fn is_exact_three_digit_version(text: &str) -> bool {
     if segments.next().is_some() {
         return false;
     }
-    [major, minor, patch].iter().all(|segment| {
-        !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
-    })
+    [major, minor, patch]
+        .iter()
+        .all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -328,7 +329,9 @@ mod tests {
         fs::create_dir_all(&cargo_dir).unwrap();
         let blocks = crates
             .iter()
-            .map(|(name, version)| format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"))
+            .map(|(name, version)| {
+                format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         fs::write(cargo_dir.join("Cargo.lock"), blocks).unwrap();
