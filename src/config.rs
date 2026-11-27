@@ -1,11 +1,12 @@
-//! Multi-target `config.toml` CRUD and path resolution.
+//! Pure portable `config.toml` CRUD and path resolution.
 //!
 //! The config file is resolved in this order:
 //! 1. an explicit `--config <PATH>` CLI value,
-//! 2. the `EUCLI_RELEASE_CONFIG` environment variable,
-//! 3. `<config_dir>/config.toml`, where `<config_dir>` is the
-//!    `EUCLI_RELEASE_CONFIG_DIR` environment variable when set, otherwise
-//!    `dirs::config_dir()/eucli-release`.
+//! 2. `<dir_of_current_exe>/config.toml`.
+//!
+//! No `%APPDATA%`, no `dirs::config_dir` and no config-dir environment
+//! variables are consulted: the binary is portable and owns the config file
+//! that sits right next to it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,39 +14,96 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::is_safe_id;
+use crate::common::{is_safe_id, normalize_relative_path};
 use crate::error::{EucliReleaseError, Result};
 
-/// Environment variable pointing directly at a config file.
-const CONFIG_PATH_ENV: &str = "EUCLI_RELEASE_CONFIG";
-
-/// Environment variable overriding the config directory.
-const CONFIG_DIR_ENV: &str = "EUCLI_RELEASE_CONFIG_DIR";
-
-/// Config file name inside the config directory.
+/// Config file name next to the executable.
 const CONFIG_FILE_NAME: &str = "config.toml";
 
-/// Catalog schema used by a target repository.
+/// Standard index update strategy for a target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum CatalogFormat {
-    FastWindowV2,
-    GenericV1,
+pub enum IndexMode {
+    /// Update an array inside a single JSON file (`index_file`).
+    AggregateArray,
+    /// Write/delete one JSON file per item (`index_file_template`).
+    PerItemFile,
+    /// GitHub Release only; no index repository update.
+    None,
 }
 
-/// A publish target: GitHub repository plus catalog placement rules.
+impl Default for IndexMode {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// A publish target: release repository, optional split index repository and
+/// index placement rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetConfig {
-    pub owner: String,
-    pub repo: String,
-    #[serde(default = "default_branch")]
-    pub branch: String,
-    #[serde(default = "default_catalog_file")]
-    pub catalog_file: String,
-    #[serde(default = "default_catalog_format")]
-    pub catalog_format: CatalogFormat,
+    pub release_owner: String,
+    pub release_repo: String,
     #[serde(default = "default_tag_template")]
     pub tag_template: String,
+    #[serde(default)]
+    pub index_owner: Option<String>,
+    #[serde(default)]
+    pub index_repo: Option<String>,
+    #[serde(default = "default_index_branch")]
+    pub index_branch: String,
+    #[serde(default)]
+    pub index_mode: IndexMode,
+    #[serde(default)]
+    pub index_file: Option<String>,
+    #[serde(default = "default_array_field")]
+    pub array_field: String,
+    #[serde(default = "default_id_field")]
+    pub id_field: String,
+    #[serde(default = "default_version_field")]
+    pub version_field: Option<String>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub timestamp_field: Option<String>,
+    #[serde(default)]
+    pub require_existing_index: bool,
+    #[serde(default)]
+    pub index_file_template: Option<String>,
+}
+
+impl Default for TargetConfig {
+    fn default() -> Self {
+        Self {
+            release_owner: String::new(),
+            release_repo: String::new(),
+            tag_template: default_tag_template(),
+            index_owner: None,
+            index_repo: None,
+            index_branch: default_index_branch(),
+            index_mode: IndexMode::None,
+            index_file: None,
+            array_field: default_array_field(),
+            id_field: default_id_field(),
+            version_field: default_version_field(),
+            sort_by: None,
+            timestamp_field: None,
+            require_existing_index: false,
+            index_file_template: None,
+        }
+    }
+}
+
+impl TargetConfig {
+    /// Owner of the index repository (falls back to the release owner).
+    pub fn effective_index_owner(&self) -> &str {
+        self.index_owner.as_deref().unwrap_or(&self.release_owner)
+    }
+
+    /// Repository of the index (falls back to the release repository).
+    pub fn effective_index_repo(&self) -> &str {
+        self.index_repo.as_deref().unwrap_or(&self.release_repo)
+    }
 }
 
 /// Root configuration document.
@@ -57,37 +115,35 @@ pub struct ReleaseConfig {
     pub targets: BTreeMap<String, TargetConfig>,
 }
 
-fn default_branch() -> String {
+fn default_index_branch() -> String {
     "main".to_string()
-}
-
-fn default_catalog_file() -> String {
-    "catalog.json".to_string()
-}
-
-fn default_catalog_format() -> CatalogFormat {
-    CatalogFormat::FastWindowV2
 }
 
 fn default_tag_template() -> String {
     "v{id}-{version}".to_string()
 }
 
-/// Resolves the config file path from the CLI flag, environment or default dir.
+fn default_array_field() -> String {
+    "items".to_string()
+}
+
+fn default_id_field() -> String {
+    "id".to_string()
+}
+
+fn default_version_field() -> Option<String> {
+    Some("version".to_string())
+}
+
+/// Resolves the config file path from the CLI flag or the executable directory.
 pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
-    if let Some(path) = non_empty_env(CONFIG_PATH_ENV) {
-        return Ok(PathBuf::from(path));
-    }
-    let config_dir = match non_empty_env(CONFIG_DIR_ENV) {
-        Some(dir) => PathBuf::from(dir),
-        None => dirs::config_dir()
-            .ok_or(EucliReleaseError::ConfigDirNotFound)?
-            .join("eucli-release"),
-    };
-    Ok(config_dir.join(CONFIG_FILE_NAME))
+    let exe = std::env::current_exe()
+        .map_err(|source| io_error("resolve current executable".to_string(), source))?;
+    let dir = exe.parent().ok_or(EucliReleaseError::ExeDirNotFound)?;
+    Ok(dir.join(CONFIG_FILE_NAME))
 }
 
 /// Loads and validates a config file, returning an empty config when absent.
@@ -212,21 +268,67 @@ fn validate_config(config: &ReleaseConfig) -> Result<()> {
     Ok(())
 }
 
-/// Validates a target name and its required non-empty fields.
+/// Validates a target name, its shared required fields and its index rules.
 fn validate_target(name: &str, target: &TargetConfig) -> std::result::Result<(), String> {
     if !is_safe_id(name) {
         return Err(invalid_target_name(name).to_string());
     }
     for (field, value) in [
-        ("owner", target.owner.as_str()),
-        ("repo", target.repo.as_str()),
-        ("branch", target.branch.as_str()),
-        ("catalog_file", target.catalog_file.as_str()),
+        ("release_owner", target.release_owner.as_str()),
+        ("release_repo", target.release_repo.as_str()),
         ("tag_template", target.tag_template.as_str()),
+        ("index_branch", target.index_branch.as_str()),
     ] {
         if value.trim().is_empty() {
             return Err(format!("target `{name}` field `{field}` must not be empty"));
         }
+    }
+    for (field, value) in [
+        ("index_owner", target.index_owner.as_deref()),
+        ("index_repo", target.index_repo.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(format!("target `{name}` field `{field}` must not be empty"));
+        }
+    }
+    match target.index_mode {
+        IndexMode::AggregateArray => validate_aggregate_target(name, target)?,
+        IndexMode::PerItemFile => validate_per_item_target(name, target)?,
+        IndexMode::None => {}
+    }
+    Ok(())
+}
+
+fn validate_aggregate_target(name: &str, target: &TargetConfig) -> std::result::Result<(), String> {
+    let index_file = target
+        .index_file
+        .as_deref()
+        .ok_or_else(|| format!("target `{name}` requires `index_file` for aggregate-array mode"))?;
+    normalize_relative_path(index_file, "index_file").map_err(|error| error.to_string())?;
+    for (field, value) in [
+        ("array_field", target.array_field.as_str()),
+        ("id_field", target.id_field.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("target `{name}` field `{field}` must not be empty"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_per_item_target(name: &str, target: &TargetConfig) -> std::result::Result<(), String> {
+    let template = target.index_file_template.as_deref().ok_or_else(|| {
+        format!("target `{name}` requires `index_file_template` for per-item-file mode")
+    })?;
+    if template.trim().is_empty() {
+        return Err(format!(
+            "target `{name}` field `index_file_template` must not be empty"
+        ));
+    }
+    if !template.contains("{id}") {
+        return Err(format!(
+            "target `{name}` field `index_file_template` must contain `{{id}}`"
+        ));
     }
     Ok(())
 }
@@ -255,13 +357,6 @@ fn available_targets(config: &ReleaseConfig) -> String {
     }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 fn io_error(context: String, source: std::io::Error) -> EucliReleaseError {
     EucliReleaseError::Io { context, source }
 }
@@ -269,57 +364,49 @@ fn io_error(context: String, source: std::io::Error) -> EucliReleaseError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-    use std::sync::Mutex;
-
     use tempfile::tempdir;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Restores an environment variable when dropped.
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<OsString>,
-    }
-
-    impl EnvGuard {
-        fn capture(key: &'static str) -> Self {
-            Self {
-                key,
-                original: std::env::var_os(key),
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    fn target(owner: &str, repo: &str) -> TargetConfig {
+    fn aggregate_target() -> TargetConfig {
         TargetConfig {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-            branch: "main".to_string(),
-            catalog_file: "catalog.json".to_string(),
-            catalog_format: CatalogFormat::FastWindowV2,
-            tag_template: "v{id}-{version}".to_string(),
+            release_owner: "noelle-silva".to_string(),
+            release_repo: "fast-window-plugins-download".to_string(),
+            index_mode: IndexMode::AggregateArray,
+            index_file: Some("catalog.json".to_string()),
+            array_field: "apps".to_string(),
+            sort_by: Some("name".to_string()),
+            timestamp_field: Some("generatedAt".to_string()),
+            require_existing_index: true,
+            ..TargetConfig::default()
         }
     }
 
-    fn config_with(targets: &[(&str, &str, &str)], default: Option<&str>) -> ReleaseConfig {
+    fn per_item_target() -> TargetConfig {
+        TargetConfig {
+            release_owner: "noelle-silva".to_string(),
+            release_repo: "my-tools-releases".to_string(),
+            index_owner: Some("noelle-silva".to_string()),
+            index_repo: Some("eucli-index".to_string()),
+            index_mode: IndexMode::PerItemFile,
+            index_file_template: Some("manifests/{id}.json".to_string()),
+            ..TargetConfig::default()
+        }
+    }
+
+    fn release_only_target(owner: &str, repo: &str) -> TargetConfig {
+        TargetConfig {
+            release_owner: owner.to_string(),
+            release_repo: repo.to_string(),
+            ..TargetConfig::default()
+        }
+    }
+
+    fn config_with(targets: &[(&str, TargetConfig)], default: Option<&str>) -> ReleaseConfig {
         let mut config = ReleaseConfig {
             default_target: default.map(str::to_string),
             targets: BTreeMap::new(),
         };
-        for (name, owner, repo) in targets {
-            config
-                .targets
-                .insert((*name).to_string(), target(owner, repo));
+        for (name, target) in targets {
+            config.targets.insert((*name).to_string(), target.clone());
         }
         config
     }
@@ -332,26 +419,25 @@ mod tests {
     }
 
     #[test]
-    fn save_and_load_round_trip() {
+    fn save_and_load_round_trip_both_modes() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("nested/config.toml");
-        let mut config = config_with(&[("fast-window", "owner", "store")], Some("fast-window"));
-        config.targets.insert(
-            "my-tools".to_string(),
-            TargetConfig {
-                owner: "owner".to_string(),
-                repo: "tools".to_string(),
-                branch: "dev".to_string(),
-                catalog_file: "releases.json".to_string(),
-                catalog_format: CatalogFormat::GenericV1,
-                tag_template: "{id}-v{version}".to_string(),
-            },
+        let config = config_with(
+            &[
+                ("fast-window", aggregate_target()),
+                ("my-tools", per_item_target()),
+            ],
+            Some("fast-window"),
         );
 
         save_config(&path, &config).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("catalog_format = \"generic-v1\""), "{raw}");
-        assert!(raw.contains("catalog_format = \"fast-window-v2\""), "{raw}");
+        assert!(raw.contains("index_mode = \"aggregate-array\""), "{raw}");
+        assert!(raw.contains("index_mode = \"per-item-file\""), "{raw}");
+        assert!(
+            raw.contains("index_file_template = \"manifests/{id}.json\""),
+            "{raw}"
+        );
         assert_eq!(load_config(&path).unwrap(), config);
     }
 
@@ -361,16 +447,170 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "[targets.only]\nowner = \"owner\"\nrepo = \"repo\"\n",
+            "[targets.only]\nrelease_owner = \"owner\"\nrelease_repo = \"repo\"\n",
         )
         .unwrap();
 
         let config = load_config(&path).unwrap();
         let target = &config.targets["only"];
-        assert_eq!(target.branch, "main");
-        assert_eq!(target.catalog_file, "catalog.json");
-        assert_eq!(target.catalog_format, CatalogFormat::FastWindowV2);
         assert_eq!(target.tag_template, "v{id}-{version}");
+        assert_eq!(target.index_owner, None);
+        assert_eq!(target.index_repo, None);
+        assert_eq!(target.index_branch, "main");
+        assert_eq!(target.index_mode, IndexMode::None);
+        assert_eq!(target.index_file, None);
+        assert_eq!(target.array_field, "items");
+        assert_eq!(target.id_field, "id");
+        assert_eq!(target.version_field.as_deref(), Some("version"));
+        assert_eq!(target.sort_by, None);
+        assert_eq!(target.timestamp_field, None);
+        assert!(!target.require_existing_index);
+        assert_eq!(target.index_file_template, None);
+    }
+
+    #[test]
+    fn effective_index_repo_falls_back_to_release_repo() {
+        let target = release_only_target("owner", "release-repo");
+        assert_eq!(target.effective_index_owner(), "owner");
+        assert_eq!(target.effective_index_repo(), "release-repo");
+
+        let target = per_item_target();
+        assert_eq!(target.effective_index_owner(), "noelle-silva");
+        assert_eq!(target.effective_index_repo(), "eucli-index");
+    }
+
+    #[test]
+    fn index_mode_serializes_as_kebab_case_and_defaults_to_none() {
+        assert_eq!(
+            serde_json::to_string(&IndexMode::AggregateArray).unwrap(),
+            "\"aggregate-array\""
+        );
+        assert_eq!(
+            serde_json::to_string(&IndexMode::PerItemFile).unwrap(),
+            "\"per-item-file\""
+        );
+        assert_eq!(serde_json::to_string(&IndexMode::None).unwrap(), "\"none\"");
+        assert_eq!(IndexMode::default(), IndexMode::None);
+    }
+
+    #[test]
+    fn validate_target_accepts_valid_modes() {
+        assert!(validate_target("fast-window", &aggregate_target()).is_ok());
+        assert!(validate_target("my-tools", &per_item_target()).is_ok());
+        assert!(validate_target("plain", &release_only_target("owner", "repo")).is_ok());
+    }
+
+    #[test]
+    fn validate_target_rejects_empty_required_fields() {
+        for (field, target) in [
+            (
+                "release_owner",
+                TargetConfig {
+                    release_owner: "  ".to_string(),
+                    ..release_only_target("owner", "repo")
+                },
+            ),
+            (
+                "release_repo",
+                TargetConfig {
+                    release_repo: String::new(),
+                    ..release_only_target("owner", "repo")
+                },
+            ),
+            (
+                "tag_template",
+                TargetConfig {
+                    tag_template: " ".to_string(),
+                    ..release_only_target("owner", "repo")
+                },
+            ),
+            (
+                "index_branch",
+                TargetConfig {
+                    index_branch: String::new(),
+                    ..release_only_target("owner", "repo")
+                },
+            ),
+            (
+                "index_owner",
+                TargetConfig {
+                    index_owner: Some("  ".to_string()),
+                    ..release_only_target("owner", "repo")
+                },
+            ),
+            (
+                "index_repo",
+                TargetConfig {
+                    index_repo: Some(String::new()),
+                    ..release_only_target("owner", "repo")
+                },
+            ),
+        ] {
+            let error = validate_target("ok", &target).unwrap_err();
+            assert!(error.contains(&format!("`{field}`")), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn validate_target_rejects_invalid_aggregate_settings() {
+        let missing_file = TargetConfig {
+            index_file: None,
+            ..aggregate_target()
+        };
+        let error = validate_target("ok", &missing_file).unwrap_err();
+        assert!(error.contains("index_file"), "{error}");
+
+        let unsafe_file = TargetConfig {
+            index_file: Some("../catalog.json".to_string()),
+            ..aggregate_target()
+        };
+        let error = validate_target("ok", &unsafe_file).unwrap_err();
+        assert!(error.contains("unsafe"), "{error}");
+
+        let empty_array = TargetConfig {
+            array_field: "  ".to_string(),
+            ..aggregate_target()
+        };
+        let error = validate_target("ok", &empty_array).unwrap_err();
+        assert!(error.contains("array_field"), "{error}");
+
+        let empty_id = TargetConfig {
+            id_field: String::new(),
+            ..aggregate_target()
+        };
+        let error = validate_target("ok", &empty_id).unwrap_err();
+        assert!(error.contains("id_field"), "{error}");
+    }
+
+    #[test]
+    fn validate_target_rejects_invalid_per_item_settings() {
+        let missing_template = TargetConfig {
+            index_file_template: None,
+            ..per_item_target()
+        };
+        let error = validate_target("ok", &missing_template).unwrap_err();
+        assert!(error.contains("index_file_template"), "{error}");
+
+        let empty_template = TargetConfig {
+            index_file_template: Some("   ".to_string()),
+            ..per_item_target()
+        };
+        let error = validate_target("ok", &empty_template).unwrap_err();
+        assert!(error.contains("index_file_template"), "{error}");
+
+        let no_placeholder = TargetConfig {
+            index_file_template: Some("manifests/latest.json".to_string()),
+            ..per_item_target()
+        };
+        let error = validate_target("ok", &no_placeholder).unwrap_err();
+        assert!(error.contains("{id}"), "{error}");
+    }
+
+    #[test]
+    fn validate_target_rejects_invalid_name() {
+        assert!(validate_target("bad name", &release_only_target("owner", "repo")).is_err());
+        assert!(validate_target("bad/name", &release_only_target("owner", "repo")).is_err());
+        assert!(validate_target("", &release_only_target("owner", "repo")).is_err());
     }
 
     #[test]
@@ -378,25 +618,37 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("nested/config.toml");
 
-        add_target(&path, "first", target("owner", "first-repo"), false).unwrap();
+        add_target(
+            &path,
+            "first",
+            release_only_target("owner", "first-repo"),
+            false,
+        )
+        .unwrap();
         let config = load_config(&path).unwrap();
         assert_eq!(config.default_target.as_deref(), Some("first"));
-        assert_eq!(config.targets["first"].repo, "first-repo");
+        assert_eq!(config.targets["first"].release_repo, "first-repo");
 
-        add_target(&path, "second", target("owner", "second-repo"), false).unwrap();
+        add_target(&path, "second", per_item_target(), false).unwrap();
         assert_eq!(
             load_config(&path).unwrap().default_target.as_deref(),
             Some("first")
         );
 
-        add_target(&path, "third", target("owner", "third-repo"), true).unwrap();
+        add_target(&path, "third", aggregate_target(), true).unwrap();
         let config = load_config(&path).unwrap();
         assert_eq!(config.default_target.as_deref(), Some("third"));
         assert_eq!(config.targets.len(), 3);
 
-        add_target(&path, " first ", target("owner", "replaced-repo"), false).unwrap();
+        add_target(
+            &path,
+            " first ",
+            release_only_target("owner", "replaced"),
+            false,
+        )
+        .unwrap();
         let config = load_config(&path).unwrap();
-        assert_eq!(config.targets["first"].repo, "replaced-repo");
+        assert_eq!(config.targets["first"].release_repo, "replaced");
         assert_eq!(config.default_target.as_deref(), Some("third"));
     }
 
@@ -406,11 +658,21 @@ mod tests {
         let path = dir.path().join("config.toml");
 
         assert!(matches!(
-            add_target(&path, "bad name", target("owner", "repo"), false),
+            add_target(
+                &path,
+                "bad name",
+                release_only_target("owner", "repo"),
+                false
+            ),
             Err(EucliReleaseError::Validation(_))
         ));
         assert!(matches!(
-            add_target(&path, "bad/name", target("owner", "repo"), false),
+            add_target(
+                &path,
+                "bad/name",
+                release_only_target("owner", "repo"),
+                false
+            ),
             Err(EucliReleaseError::Validation(_))
         ));
         assert!(matches!(
@@ -418,8 +680,8 @@ mod tests {
                 &path,
                 "ok",
                 TargetConfig {
-                    owner: "  ".into(),
-                    ..target("x", "repo")
+                    release_owner: "  ".into(),
+                    ..release_only_target("owner", "repo")
                 },
                 false
             ),
@@ -431,7 +693,20 @@ mod tests {
                 "ok",
                 TargetConfig {
                     tag_template: String::new(),
-                    ..target("owner", "repo")
+                    ..release_only_target("owner", "repo")
+                },
+                false
+            ),
+            Err(EucliReleaseError::Validation(_))
+        ));
+        assert!(matches!(
+            add_target(
+                &path,
+                "ok",
+                TargetConfig {
+                    index_mode: IndexMode::AggregateArray,
+                    index_file: None,
+                    ..release_only_target("owner", "repo")
                 },
                 false
             ),
@@ -444,15 +719,15 @@ mod tests {
     fn remove_target_removes_entry_and_clears_default() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        add_target(&path, "one", target("owner", "one"), true).unwrap();
-        add_target(&path, "two", target("owner", "two"), true).unwrap();
+        add_target(&path, "one", release_only_target("owner", "one"), true).unwrap();
+        add_target(&path, "two", release_only_target("owner", "two"), true).unwrap();
 
-        assert_eq!(remove_target(&path, "one").unwrap().repo, "one");
+        assert_eq!(remove_target(&path, "one").unwrap().release_repo, "one");
         let config = load_config(&path).unwrap();
         assert!(!config.targets.contains_key("one"));
         assert_eq!(config.default_target.as_deref(), Some("two"));
 
-        assert_eq!(remove_target(&path, " two ").unwrap().repo, "two");
+        assert_eq!(remove_target(&path, " two ").unwrap().release_repo, "two");
         let config = load_config(&path).unwrap();
         assert!(config.targets.is_empty());
         assert_eq!(config.default_target, None);
@@ -471,8 +746,8 @@ mod tests {
     fn set_default_target_updates_and_validates() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        add_target(&path, "one", target("owner", "one"), false).unwrap();
-        add_target(&path, "two", target("owner", "two"), false).unwrap();
+        add_target(&path, "one", release_only_target("owner", "one"), false).unwrap();
+        add_target(&path, "two", release_only_target("owner", "two"), false).unwrap();
 
         set_default_target(&path, "two").unwrap();
         assert_eq!(
@@ -493,17 +768,20 @@ mod tests {
     #[test]
     fn resolve_target_prefers_explicit_then_default() {
         let config = config_with(
-            &[("alpha", "owner", "alpha"), ("beta", "owner", "beta")],
+            &[
+                ("alpha", release_only_target("owner", "alpha")),
+                ("beta", release_only_target("owner", "beta")),
+            ],
             Some("beta"),
         );
 
         let (name, target) = resolve_target(&config, None).unwrap();
         assert_eq!(name, "beta");
-        assert_eq!(target.repo, "beta");
+        assert_eq!(target.release_repo, "beta");
 
         let (name, target) = resolve_target(&config, Some("alpha")).unwrap();
         assert_eq!(name, "alpha");
-        assert_eq!(target.repo, "alpha");
+        assert_eq!(target.release_repo, "alpha");
 
         let (name, _) = resolve_target(&config, Some(" beta ")).unwrap();
         assert_eq!(name, "beta");
@@ -516,12 +794,18 @@ mod tests {
 
     #[test]
     fn resolve_target_falls_back_to_sole_target() {
-        let config = config_with(&[("only", "owner", "only")], None);
+        let config = config_with(&[("only", release_only_target("owner", "only"))], None);
         let (name, target) = resolve_target(&config, None).unwrap();
         assert_eq!(name, "only");
-        assert_eq!(target.repo, "only");
+        assert_eq!(target.release_repo, "only");
 
-        let config = config_with(&[("one", "owner", "one"), ("two", "owner", "two")], None);
+        let config = config_with(
+            &[
+                ("one", release_only_target("owner", "one")),
+                ("two", release_only_target("owner", "two")),
+            ],
+            None,
+        );
         assert!(matches!(
             resolve_target(&config, None),
             Err(EucliReleaseError::TargetNotFound(_))
@@ -540,7 +824,7 @@ mod tests {
 
         fs::write(
             &path,
-            "[targets.\"bad name\"]\nowner = \"owner\"\nrepo = \"repo\"\n",
+            "[targets.\"bad name\"]\nrelease_owner = \"owner\"\nrelease_repo = \"repo\"\n",
         )
         .unwrap();
         assert!(matches!(
@@ -548,7 +832,21 @@ mod tests {
             Err(EucliReleaseError::Config(_))
         ));
 
-        fs::write(&path, "[targets.ok]\nowner = \"\"\nrepo = \"repo\"\n").unwrap();
+        fs::write(
+            &path,
+            "[targets.ok]\nrelease_owner = \"\"\nrelease_repo = \"repo\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_config(&path),
+            Err(EucliReleaseError::Config(_))
+        ));
+
+        fs::write(
+            &path,
+            "[targets.ok]\nrelease_owner = \"owner\"\nrelease_repo = \"repo\"\nindex_mode = \"aggregate-array\"\n",
+        )
+        .unwrap();
         assert!(matches!(
             load_config(&path),
             Err(EucliReleaseError::Config(_))
@@ -579,42 +877,9 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_path_honours_env_overrides() {
-        let _lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _config_guard = EnvGuard::capture(CONFIG_PATH_ENV);
-        let _dir_guard = EnvGuard::capture(CONFIG_DIR_ENV);
-
-        std::env::set_var(CONFIG_PATH_ENV, "C:/tmp/env-config.toml");
-        std::env::set_var(CONFIG_DIR_ENV, "C:/tmp/env-dir");
-
-        assert_eq!(
-            resolve_config_path(Some(Path::new("explicit.toml"))).unwrap(),
-            PathBuf::from("explicit.toml")
-        );
-        assert_eq!(
-            resolve_config_path(None).unwrap(),
-            PathBuf::from("C:/tmp/env-config.toml")
-        );
-
-        std::env::set_var(CONFIG_PATH_ENV, "   ");
-        assert_eq!(
-            resolve_config_path(None).unwrap(),
-            PathBuf::from("C:/tmp/env-dir").join(CONFIG_FILE_NAME)
-        );
-
-        std::env::remove_var(CONFIG_PATH_ENV);
-        std::env::set_var(CONFIG_DIR_ENV, "  ");
-        match dirs::config_dir() {
-            Some(dir) => assert_eq!(
-                resolve_config_path(None).unwrap(),
-                dir.join("eucli-release").join(CONFIG_FILE_NAME)
-            ),
-            None => assert!(matches!(
-                resolve_config_path(None),
-                Err(EucliReleaseError::ConfigDirNotFound)
-            )),
-        }
+    fn resolve_config_path_defaults_next_to_current_executable() {
+        let exe = std::env::current_exe().unwrap();
+        let expected = exe.parent().unwrap().join(CONFIG_FILE_NAME);
+        assert_eq!(resolve_config_path(None).unwrap(), expected);
     }
 }

@@ -3,6 +3,7 @@
 //! [`CliGhRunner`] is the production implementation; every GitHub interaction
 //! the crate performs goes through the mockable [`GhRunner`] trait.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -49,26 +50,39 @@ pub struct RemoteFile {
     pub sha: String,
 }
 
-/// Input describing the release asset that must exist remotely.
+/// One local file that must be uploaded as a release asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnsureAssetInput {
+pub struct AssetUploadSpec {
+    pub asset_name: String,
+    pub asset_path: PathBuf,
+}
+
+/// Input describing the release and the assets that must exist remotely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsureAssetsInput {
     pub tag: String,
     pub name: String,
     pub body: String,
-    pub asset_name: String,
-    pub asset_path: PathBuf,
+    pub assets: Vec<AssetUploadSpec>,
     pub force: bool,
 }
 
-/// Result of ensuring a release asset exists.
+/// A release asset uploaded during the current transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedAsset {
+    pub id: u64,
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+/// Result of ensuring a release and its assets exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadedRelease {
     pub release_id: u64,
     pub tag: String,
     pub created_release: bool,
-    pub uploaded_asset_id: u64,
+    pub uploaded_assets: Vec<UploadedAsset>,
     pub release_url: String,
-    pub asset_url: String,
 }
 
 /// Every GitHub interaction the crate performs, mockable in tests.
@@ -126,6 +140,17 @@ pub trait GhRunner {
         message: &str,
         content: &str,
         sha: Option<&str>,
+    ) -> Result<String>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_repo_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        branch: &str,
+        message: &str,
+        sha: &str,
     ) -> Result<String>;
 }
 
@@ -363,15 +388,56 @@ impl GhRunner for CliGhRunner {
         })?;
         json_string(commit, "html_url", "update repository file")
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_repo_file(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        branch: &str,
+        message: &str,
+        sha: &str,
+    ) -> Result<String> {
+        let endpoint = format!("repos/{owner}/{repo}/contents/{}", encode_repo_path(path));
+        let payload = serde_json::json!({
+            "message": message,
+            "sha": sha,
+            "branch": branch,
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(|error| {
+            EucliReleaseError::Gh(format!("serialize repository file payload: {error}"))
+        })?;
+        let output = run_gh(
+            &["api", "-X", "DELETE", &endpoint, "--input", "-"],
+            Some(&bytes),
+        )?;
+        if !output.status.success() {
+            if is_conflict(&output) {
+                return Err(EucliReleaseError::Conflict(format!(
+                    "delete `{path}` on `{branch}` failed: {}",
+                    output_text(&output)
+                )));
+            }
+            return Err(gh_error("delete repository file", &output));
+        }
+        let value = parse_json("delete repository file", &output)?;
+        let commit = value.get("commit").ok_or_else(|| {
+            EucliReleaseError::Gh("delete repository file response is missing `commit`".to_string())
+        })?;
+        json_string(commit, "html_url", "delete repository file")
+    }
 }
 
-/// Creates or reuses a release and uploads the requested asset.
-pub fn ensure_release_asset<R: GhRunner>(
+/// Creates or reuses a release and uploads every requested asset.
+pub fn ensure_release_assets<R: GhRunner>(
     gh: &R,
     owner: &str,
     repo: &str,
-    input: &EnsureAssetInput,
+    input: &EnsureAssetsInput,
 ) -> Result<UploadedRelease> {
+    validate_asset_specs(input)?;
+
     let mut created_release = false;
     let release = match gh.get_release_by_tag(owner, repo, &input.tag)? {
         Some(release) => release,
@@ -381,73 +447,148 @@ pub fn ensure_release_asset<R: GhRunner>(
         }
     };
 
-    let assets = gh.list_release_assets(owner, repo, release.id)?;
-    if assets.iter().any(|asset| asset.name == input.asset_name) && !input.force {
-        let refusal = EucliReleaseError::Validation(format!(
-            "release asset `{}` already exists for tag `{}` in {owner}/{repo}; pass --force to overwrite",
-            input.asset_name, input.tag
-        ));
-        if created_release {
-            if let Err(cleanup_error) =
-                rollback_created_release(gh, owner, repo, release.id, &input.tag)
-            {
-                return Err(EucliReleaseError::Gh(format!(
-                    "{refusal}; rollback of the newly created release failed: {cleanup_error}"
-                )));
+    let existing = gh.list_release_assets(owner, repo, release.id)?;
+    if !input.force {
+        if let Some(collision) = find_collision(&existing, input) {
+            let refusal = EucliReleaseError::Validation(format!(
+                "release asset `{}` already exists for tag `{}` in {owner}/{repo}; pass --force to overwrite",
+                collision, input.tag
+            ));
+            if created_release {
+                return match rollback_created_release(gh, owner, repo, release.id, &input.tag) {
+                    Ok(()) => Err(refusal),
+                    Err(cleanup_error) => Err(EucliReleaseError::Gh(format!(
+                        "{refusal}; rollback of the newly created release failed: {cleanup_error}"
+                    ))),
+                };
             }
+            return Err(refusal);
         }
-        return Err(refusal);
     }
 
-    if let Err(upload_error) =
-        gh.upload_release_asset(owner, repo, &input.tag, &input.asset_path, input.force)
-    {
-        if created_release {
-            if let Err(cleanup_error) =
+    let mut uploaded_names: Vec<&str> = Vec::new();
+    for spec in &input.assets {
+        if let Err(upload_error) =
+            gh.upload_release_asset(owner, repo, &input.tag, &spec.asset_path, input.force)
+        {
+            let rollback = if created_release {
                 rollback_created_release(gh, owner, repo, release.id, &input.tag)
-            {
-                return Err(EucliReleaseError::Gh(format!(
-                    "{upload_error}; rollback of the newly created release failed: {cleanup_error}"
-                )));
-            }
+            } else {
+                rollback_uploaded_assets(gh, owner, repo, release.id, &uploaded_names)
+            };
+            return match rollback {
+                Ok(()) => Err(upload_error),
+                Err(cleanup_error) => Err(EucliReleaseError::Gh(format!(
+                    "{upload_error}; rollback of the uploaded assets failed: {cleanup_error}"
+                ))),
+            };
         }
-        return Err(upload_error);
+        uploaded_names.push(spec.asset_name.as_str());
     }
 
     let assets = gh.list_release_assets(owner, repo, release.id)?;
-    let uploaded = assets
+    let uploaded_assets = input
+        .assets
         .iter()
-        .find(|asset| asset.name == input.asset_name)
-        .ok_or_else(|| {
-            EucliReleaseError::Gh(format!(
-                "uploaded asset `{}` was not found when re-listing release {}",
-                input.asset_name, release.id
-            ))
-        })?;
+        .map(|spec| {
+            let asset = assets
+                .iter()
+                .find(|asset| asset.name == spec.asset_name)
+                .ok_or_else(|| {
+                    EucliReleaseError::Gh(format!(
+                        "uploaded asset `{}` was not found when re-listing release {}",
+                        spec.asset_name, release.id
+                    ))
+                })?;
+            Ok(UploadedAsset {
+                id: asset.id,
+                name: asset.name.clone(),
+                browser_download_url: asset.browser_download_url.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     Ok(UploadedRelease {
         release_id: release.id,
         tag: input.tag.clone(),
         created_release,
-        uploaded_asset_id: uploaded.id,
+        uploaded_assets,
         release_url: release.html_url,
-        asset_url: uploaded.browser_download_url.clone(),
     })
 }
 
-/// Rolls back a release or asset created by [`ensure_release_asset`].
+/// Rolls back a release or assets created by [`ensure_release_assets`].
 pub fn cleanup_uploaded_release<R: GhRunner>(
     gh: &R,
     owner: &str,
     repo: &str,
     uploaded: &UploadedRelease,
 ) -> Result<()> {
-    if uploaded.created_release && uploaded.release_id > 0 {
+    if uploaded.created_release {
         return rollback_created_release(gh, owner, repo, uploaded.release_id, &uploaded.tag);
     }
-    if uploaded.uploaded_asset_id > 0 {
-        gh.delete_release_asset(owner, repo, uploaded.uploaded_asset_id)?;
+    let mut failures = Vec::new();
+    for asset in &uploaded.uploaded_assets {
+        if let Err(error) = gh.delete_release_asset(owner, repo, asset.id) {
+            failures.push(format!("delete asset {}: {error}", asset.id));
+        }
+    }
+    collect_failures(failures)
+}
+
+/// Rejects empty asset lists and duplicate asset names before any GitHub call.
+fn validate_asset_specs(input: &EnsureAssetsInput) -> Result<()> {
+    if input.assets.is_empty() {
+        return Err(EucliReleaseError::Validation(
+            "at least one release asset is required".to_string(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for spec in &input.assets {
+        if !seen.insert(spec.asset_name.as_str()) {
+            return Err(EucliReleaseError::Validation(format!(
+                "duplicate release asset name `{}`",
+                spec.asset_name
+            )));
+        }
     }
     Ok(())
+}
+
+/// Returns the first requested asset name already present remotely.
+fn find_collision<'a>(
+    existing: &[GhReleaseAsset],
+    input: &'a EnsureAssetsInput,
+) -> Option<&'a str> {
+    input
+        .assets
+        .iter()
+        .map(|spec| spec.asset_name.as_str())
+        .find(|name| existing.iter().any(|asset| asset.name == *name))
+}
+
+/// Deletes the assets uploaded by the current call, collecting all failures.
+fn rollback_uploaded_assets<R: GhRunner>(
+    gh: &R,
+    owner: &str,
+    repo: &str,
+    release_id: u64,
+    uploaded_names: &[&str],
+) -> Result<()> {
+    if uploaded_names.is_empty() {
+        return Ok(());
+    }
+    let assets = gh.list_release_assets(owner, repo, release_id)?;
+    let mut failures = Vec::new();
+    for asset in &assets {
+        if !uploaded_names.contains(&asset.name.as_str()) {
+            continue;
+        }
+        if let Err(error) = gh.delete_release_asset(owner, repo, asset.id) {
+            failures.push(format!("delete asset {}: {error}", asset.id));
+        }
+    }
+    collect_failures(failures)
 }
 
 /// Deletes a freshly created release and its tag, collecting both failures.
@@ -465,6 +606,10 @@ fn rollback_created_release<R: GhRunner>(
     if let Err(error) = gh.delete_tag(owner, repo, tag) {
         failures.push(format!("delete tag {tag}: {error}"));
     }
+    collect_failures(failures)
+}
+
+fn collect_failures(failures: Vec<String>) -> Result<()> {
     if failures.is_empty() {
         Ok(())
     } else {
@@ -648,7 +793,8 @@ mod tests {
         release: Option<GhRelease>,
         assets: Vec<GhReleaseAsset>,
         next_asset_id: u64,
-        fail_upload: bool,
+        fail_upload_after: Option<usize>,
+        uploads_since_failure: usize,
         calls: Vec<String>,
     }
 
@@ -678,8 +824,8 @@ mod tests {
             }
         }
 
-        fn fail_upload(&self) {
-            self.state.borrow_mut().fail_upload = true;
+        fn fail_upload_after(&self, successes: usize) {
+            self.state.borrow_mut().fail_upload_after = Some(successes);
         }
 
         fn calls(&self) -> Vec<String> {
@@ -756,11 +902,15 @@ mod tests {
             state
                 .calls
                 .push(format!("upload:{tag}:{file_name}:clobber={clobber}"));
-            if state.fail_upload {
+            if state
+                .fail_upload_after
+                .is_some_and(|limit| state.uploads_since_failure >= limit)
+            {
                 return Err(EucliReleaseError::Gh(
                     "simulated upload failure".to_string(),
                 ));
             }
+            state.uploads_since_failure += 1;
             if clobber {
                 state.assets.retain(|asset| asset.name != file_name);
             }
@@ -838,6 +988,19 @@ mod tests {
         ) -> Result<String> {
             unimplemented!("repository file writes are not used by release-flow tests")
         }
+
+        #[allow(clippy::too_many_arguments)]
+        fn delete_repo_file(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _path: &str,
+            _branch: &str,
+            _message: &str,
+            _sha: &str,
+        ) -> Result<String> {
+            unimplemented!("repository file deletes are not used by release-flow tests")
+        }
     }
 
     fn existing_release(id: u64, tag: &str) -> GhRelease {
@@ -861,51 +1024,97 @@ mod tests {
         }
     }
 
-    fn asset_input(asset_name: &str, force: bool) -> EnsureAssetInput {
-        EnsureAssetInput {
+    fn spec(asset_name: &str) -> AssetUploadSpec {
+        AssetUploadSpec {
+            asset_name: asset_name.to_string(),
+            asset_path: PathBuf::from(asset_name),
+        }
+    }
+
+    fn assets_input(asset_names: &[&str], force: bool) -> EnsureAssetsInput {
+        EnsureAssetsInput {
             tag: "vapp-1.0.0".to_string(),
             name: "App 1.0.0".to_string(),
             body: "Release notes".to_string(),
-            asset_name: asset_name.to_string(),
-            asset_path: PathBuf::from(asset_name),
+            assets: asset_names.iter().map(|name| spec(name)).collect(),
             force,
         }
     }
 
     #[test]
-    fn ensure_release_asset_creates_release_and_uploads_asset() {
+    fn ensure_release_assets_creates_release_and_uploads_every_asset() {
         let gh = MockGhRunner::new();
-        let uploaded =
-            ensure_release_asset(&gh, "owner", "repo", &asset_input("app.zip", false)).unwrap();
+        let uploaded = ensure_release_assets(
+            &gh,
+            "owner",
+            "repo",
+            &assets_input(&["app.zip", "app.sig"], false),
+        )
+        .unwrap();
 
         assert!(uploaded.created_release);
         assert_eq!(uploaded.release_id, MOCK_RELEASE_ID);
         assert_eq!(uploaded.tag, "vapp-1.0.0");
-        assert_eq!(uploaded.uploaded_asset_id, 1000);
         assert_eq!(
             uploaded.release_url,
             "https://github.com/owner/repo/releases/tag/vapp-1.0.0"
         );
         assert_eq!(
-            uploaded.asset_url,
-            "https://github.com/owner/repo/releases/download/vapp-1.0.0/app.zip"
+            uploaded
+                .uploaded_assets
+                .iter()
+                .map(|asset| (asset.id, asset.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1000, "app.zip"), (1001, "app.sig")]
+        );
+        assert_eq!(
+            uploaded.uploaded_assets[1].browser_download_url,
+            "https://github.com/owner/repo/releases/download/vapp-1.0.0/app.sig"
         );
 
         let calls = gh.calls();
         assert!(calls.contains(&"get_release_by_tag:vapp-1.0.0".to_string()));
         assert!(calls.contains(&"create_release:vapp-1.0.0".to_string()));
         assert!(calls.contains(&"upload:vapp-1.0.0:app.zip:clobber=false".to_string()));
+        assert!(calls.contains(&"upload:vapp-1.0.0:app.sig:clobber=false".to_string()));
     }
 
     #[test]
-    fn ensure_release_asset_rejects_existing_asset_without_force() {
+    fn ensure_release_assets_rejects_empty_or_duplicate_assets() {
+        let gh = MockGhRunner::new();
+
+        let empty =
+            ensure_release_assets(&gh, "owner", "repo", &assets_input(&[], false)).unwrap_err();
+        assert!(matches!(empty, EucliReleaseError::Validation(_)));
+        assert!(empty.to_string().contains("at least one"));
+
+        let duplicate = ensure_release_assets(
+            &gh,
+            "owner",
+            "repo",
+            &assets_input(&["a.zip", "a.zip"], false),
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate, EucliReleaseError::Validation(_)));
+        assert!(duplicate.to_string().contains("duplicate"));
+
+        assert!(gh.calls().is_empty());
+    }
+
+    #[test]
+    fn ensure_release_assets_rejects_existing_asset_without_force() {
         let gh = MockGhRunner::with_existing_release(
             existing_release(7, "vapp-1.0.0"),
-            vec![existing_asset(11, "app.zip")],
+            vec![existing_asset(11, "app.sig")],
         );
 
-        let error =
-            ensure_release_asset(&gh, "owner", "repo", &asset_input("app.zip", false)).unwrap_err();
+        let error = ensure_release_assets(
+            &gh,
+            "owner",
+            "repo",
+            &assets_input(&["app.zip", "app.sig"], false),
+        )
+        .unwrap_err();
         assert!(matches!(error, EucliReleaseError::Validation(_)));
         assert!(error.to_string().contains("already exists"));
         assert!(error.to_string().contains("--force"));
@@ -917,38 +1126,50 @@ mod tests {
     }
 
     #[test]
-    fn ensure_release_asset_force_overwrites_existing_asset() {
+    fn ensure_release_assets_force_overwrites_existing_asset() {
         let gh = MockGhRunner::with_existing_release(
             existing_release(7, "vapp-1.0.0"),
             vec![existing_asset(11, "app.zip")],
         );
 
-        let uploaded =
-            ensure_release_asset(&gh, "owner", "repo", &asset_input("app.zip", true)).unwrap();
+        let uploaded = ensure_release_assets(
+            &gh,
+            "owner",
+            "repo",
+            &assets_input(&["app.zip", "app.sig"], true),
+        )
+        .unwrap();
         assert!(!uploaded.created_release);
         assert_eq!(uploaded.release_id, 7);
-        assert_eq!(uploaded.uploaded_asset_id, 1000);
         assert_eq!(
-            uploaded.asset_url,
-            "https://github.com/owner/repo/releases/download/vapp-1.0.0/app.zip"
+            uploaded
+                .uploaded_assets
+                .iter()
+                .map(|asset| asset.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app.zip", "app.sig"]
         );
 
         let state = gh.state.borrow();
-        assert_eq!(state.assets.len(), 1);
-        assert_eq!(state.assets[0].id, 1000);
-        assert_eq!(state.assets[0].name, "app.zip");
+        assert_eq!(state.assets.len(), 2);
+        assert!(!state.assets.iter().any(|asset| asset.id == 11));
         assert!(state
             .calls
             .contains(&"upload:vapp-1.0.0:app.zip:clobber=true".to_string()));
     }
 
     #[test]
-    fn ensure_release_asset_rolls_back_created_release_when_upload_fails() {
+    fn ensure_release_assets_rolls_back_created_release_when_upload_fails() {
         let gh = MockGhRunner::new();
-        gh.fail_upload();
+        gh.fail_upload_after(1);
 
-        let error =
-            ensure_release_asset(&gh, "owner", "repo", &asset_input("app.zip", false)).unwrap_err();
+        let error = ensure_release_assets(
+            &gh,
+            "owner",
+            "repo",
+            &assets_input(&["app.zip", "app.sig"], false),
+        )
+        .unwrap_err();
         assert!(matches!(error, EucliReleaseError::Gh(_)));
         assert!(error.to_string().contains("simulated upload failure"));
 
@@ -962,6 +1183,30 @@ mod tests {
     }
 
     #[test]
+    fn ensure_release_assets_deletes_uploaded_assets_when_existing_release_upload_fails() {
+        let gh = MockGhRunner::with_existing_release(existing_release(7, "vapp-1.0.0"), Vec::new());
+        gh.fail_upload_after(1);
+
+        let error = ensure_release_assets(
+            &gh,
+            "owner",
+            "repo",
+            &assets_input(&["app.zip", "app.sig"], false),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("simulated upload failure"));
+
+        let state = gh.state.borrow();
+        assert!(state.release.is_some());
+        assert!(state.assets.is_empty());
+        assert!(state.calls.contains(&"delete_asset:1000".to_string()));
+        assert!(!state
+            .calls
+            .iter()
+            .any(|call| call.starts_with("delete_release:")));
+    }
+
+    #[test]
     fn cleanup_uploaded_release_deletes_created_release_and_tag() {
         let gh = MockGhRunner::with_existing_release(
             existing_release(MOCK_RELEASE_ID, "vapp-1.0.0"),
@@ -971,10 +1216,13 @@ mod tests {
             release_id: MOCK_RELEASE_ID,
             tag: "vapp-1.0.0".to_string(),
             created_release: true,
-            uploaded_asset_id: 1000,
+            uploaded_assets: vec![UploadedAsset {
+                id: 1000,
+                name: "app.zip".to_string(),
+                browser_download_url:
+                    "https://github.com/owner/repo/releases/download/vapp-1.0.0/app.zip".to_string(),
+            }],
             release_url: "https://github.com/owner/repo/releases/tag/vapp-1.0.0".to_string(),
-            asset_url: "https://github.com/owner/repo/releases/download/vapp-1.0.0/app.zip"
-                .to_string(),
         };
 
         cleanup_uploaded_release(&gh, "owner", "repo", &uploaded).unwrap();
@@ -992,19 +1240,28 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_uploaded_release_deletes_only_uploaded_asset_for_existing_release() {
+    fn cleanup_uploaded_release_deletes_only_uploaded_assets_for_existing_release() {
         let gh = MockGhRunner::with_existing_release(
             existing_release(7, "vapp-1.0.0"),
-            vec![existing_asset(42, "app.zip")],
+            vec![existing_asset(42, "app.zip"), existing_asset(43, "app.sig")],
         );
         let uploaded = UploadedRelease {
             release_id: 7,
             tag: "vapp-1.0.0".to_string(),
             created_release: false,
-            uploaded_asset_id: 42,
+            uploaded_assets: vec![
+                UploadedAsset {
+                    id: 42,
+                    name: "app.zip".to_string(),
+                    browser_download_url: "https://example.test/app.zip".to_string(),
+                },
+                UploadedAsset {
+                    id: 43,
+                    name: "app.sig".to_string(),
+                    browser_download_url: "https://example.test/app.sig".to_string(),
+                },
+            ],
             release_url: "https://github.com/owner/repo/releases/tag/vapp-1.0.0".to_string(),
-            asset_url: "https://github.com/owner/repo/releases/download/vapp-1.0.0/app.zip"
-                .to_string(),
         };
 
         cleanup_uploaded_release(&gh, "owner", "repo", &uploaded).unwrap();
@@ -1013,6 +1270,7 @@ mod tests {
         assert!(state.release.is_some());
         assert!(state.assets.is_empty());
         assert!(state.calls.contains(&"delete_asset:42".to_string()));
+        assert!(state.calls.contains(&"delete_asset:43".to_string()));
         assert!(!state
             .calls
             .iter()

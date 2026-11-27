@@ -1,34 +1,18 @@
 //! Shared value rules: safe ids, strict SemVer, safe relative paths, hashing,
-//! version reading, catalog icons, artifact facts and executable lookup.
+//! owner/repo parsing, artifact facts and executable lookup.
 //!
-//! These rules are the single source of truth used by the manifest, catalog,
-//! packager, verify, gh and ops modules.
+//! These rules are the single source of truth used by the config, gh, index,
+//! ops and cli modules.
 
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{EucliReleaseError, Result};
-
-/// Maximum accepted length of a catalog icon data URL.
-pub const CATALOG_ICON_MAX_DATA_URL_LEN: usize = 200_000;
-
-/// Directory inside a store package that holds bundled assets (icons).
-pub const STORE_ICON_DIR: &str = "assets";
-
-/// Icon payload embedded in a FastWindow catalog app entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogIcon {
-    #[serde(rename = "type")]
-    pub icon_type: String,
-    #[serde(rename = "dataUrl")]
-    pub data_url: String,
-}
 
 /// Facts about a release artifact file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -116,13 +100,21 @@ pub fn normalize_relative_path(value: &str, field: &str) -> Result<String> {
     Ok(normalized)
 }
 
-/// Maps an icon path to its location inside a store package: `assets/<basename>`.
-pub fn store_icon_package_path(icon_relative: &str) -> String {
-    let basename = icon_relative
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(icon_relative);
-    format!("{STORE_ICON_DIR}/{basename}")
+/// Parses an `owner/repo` repository spec.
+///
+/// The spec must contain exactly two non-empty segments separated by a single
+/// `/`; whitespace anywhere in a segment is rejected.
+pub fn parse_owner_repo(spec: &str) -> Result<(String, String)> {
+    let value = spec.trim();
+    let mut segments = value.split('/');
+    let owner = segments.next().unwrap_or_default();
+    let repo = segments.next().unwrap_or_default();
+    if segments.next().is_some() || !is_repo_segment(owner) || !is_repo_segment(repo) {
+        return Err(EucliReleaseError::Validation(format!(
+            "repository must be in `owner/repo` form: {spec:?}"
+        )));
+    }
+    Ok((owner.to_string(), repo.to_string()))
 }
 
 /// Streams the file through SHA-256 and returns lowercase hex.
@@ -141,64 +133,6 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hex::encode(hasher.finalize()))
-}
-
-/// Reads `root/<version_source>`, extracts its string `version` field and
-/// validates it as strict SemVer.
-pub fn read_version(root: &Path, version_source: &str) -> Result<String> {
-    let source = normalize_relative_path(version_source, "versionSource")?;
-    let file = root.join(&source);
-    let text = fs::read_to_string(&file)
-        .map_err(|source| io_error(format!("read versionSource {}", file.display()), source))?;
-    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
-        EucliReleaseError::Validation(format!(
-            "versionSource {} is not valid JSON: {error}",
-            file.display()
-        ))
-    })?;
-    let raw = payload
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            EucliReleaseError::Validation(format!(
-                "versionSource {} must contain a string \"version\"",
-                file.display()
-            ))
-        })?;
-    parse_semver_strict(raw).ok_or_else(|| {
-        let shown = raw.trim();
-        let shown = if shown.is_empty() { "(empty)" } else { shown };
-        EucliReleaseError::Validation(format!("versionSource version must be x.y.z: {shown}"))
-    })
-}
-
-/// Builds a base64 data URL catalog icon from a `.png` or `.svg` file.
-pub fn build_catalog_icon(root: &Path, icon_rel: &str) -> Result<CatalogIcon> {
-    let icon = normalize_relative_path(icon_rel, "package.icon")?;
-    let mime = icon_mime(&icon)?;
-    let file = root.join(&icon);
-    let metadata = fs::metadata(&file)
-        .map_err(|source| io_error(format!("read icon {}", file.display()), source))?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err(EucliReleaseError::Validation(format!(
-            "icon must be a non-empty file: {icon}"
-        )));
-    }
-    let bytes = fs::read(&file)
-        .map_err(|source| io_error(format!("read icon {}", file.display()), source))?;
-    let data_url = format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    );
-    if data_url.len() > CATALOG_ICON_MAX_DATA_URL_LEN {
-        return Err(EucliReleaseError::Validation(format!(
-            "icon data URL is too large: {icon}"
-        )));
-    }
-    Ok(CatalogIcon {
-        icon_type: "data".to_string(),
-        data_url,
-    })
 }
 
 /// Verifies that the artifact exists as a non-empty regular file and returns
@@ -330,6 +264,10 @@ fn is_strict_semver_segment(segment: &str) -> bool {
     }
 }
 
+fn is_repo_segment(segment: &str) -> bool {
+    !segment.is_empty() && !segment.chars().any(char::is_whitespace)
+}
+
 fn semver_error(value: &str) -> EucliReleaseError {
     EucliReleaseError::Validation(format!("version must be x.y.z: {value}"))
 }
@@ -337,20 +275,6 @@ fn semver_error(value: &str) -> EucliReleaseError {
 fn has_windows_drive_prefix(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn icon_mime(icon: &str) -> Result<&'static str> {
-    let extension = Path::new(icon)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("png") => Ok("image/png"),
-        Some("svg") => Ok("image/svg+xml"),
-        _ => Err(EucliReleaseError::Validation(
-            "package.icon must be a .png or .svg file".to_string(),
-        )),
-    }
 }
 
 fn io_error(context: String, source: std::io::Error) -> EucliReleaseError {
@@ -516,13 +440,37 @@ mod tests {
     }
 
     #[test]
-    fn store_icon_package_path_uses_forward_slash_assets_dir() {
-        assert_eq!(store_icon_package_path("icons/logo.png"), "assets/logo.png");
+    fn parse_owner_repo_accepts_repository_specs() {
         assert_eq!(
-            store_icon_package_path(r"icons\logo.png"),
-            "assets/logo.png"
+            parse_owner_repo("noelle-silva/fast-window-plugins-download").unwrap(),
+            (
+                "noelle-silva".to_string(),
+                "fast-window-plugins-download".to_string()
+            )
         );
-        assert_eq!(store_icon_package_path("logo.svg"), "assets/logo.svg");
+        assert_eq!(
+            parse_owner_repo("  owner/my.tools_2 ").unwrap(),
+            ("owner".to_string(), "my.tools_2".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_owner_repo_rejects_invalid_specs() {
+        for value in [
+            "",
+            "   ",
+            "owner",
+            "/repo",
+            "owner/",
+            "owner/repo/extra",
+            "owner /repo",
+            "own er/repo",
+            "owner/re po",
+            "owner/re\npo",
+            " owner / repo ",
+        ] {
+            assert!(parse_owner_repo(value).is_err(), "{value:?}");
+        }
     }
 
     #[test]
@@ -550,151 +498,6 @@ mod tests {
         assert!(matches!(
             sha256_file_hex(&missing),
             Err(EucliReleaseError::Io { .. })
-        ));
-    }
-
-    #[test]
-    fn read_version_reads_nested_version_source() {
-        let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("nested")).unwrap();
-        write_file(
-            &dir.path().join("nested/version.json"),
-            br#"{"version": " 1.2.3 "}"#,
-        );
-        assert_eq!(
-            read_version(dir.path(), "nested/version.json").unwrap(),
-            "1.2.3"
-        );
-    }
-
-    #[test]
-    fn read_version_rejects_invalid_payloads() {
-        let dir = tempdir().unwrap();
-
-        assert!(matches!(
-            read_version(dir.path(), "missing.json"),
-            Err(EucliReleaseError::Io { .. })
-        ));
-        assert!(matches!(
-            read_version(dir.path(), ""),
-            Err(EucliReleaseError::Validation(_))
-        ));
-        assert!(matches!(
-            read_version(dir.path(), "../version.json"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(&dir.path().join("bad.json"), b"{ not json");
-        assert!(matches!(
-            read_version(dir.path(), "bad.json"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(&dir.path().join("no-version.json"), br#"{"name": "x"}"#);
-        assert!(matches!(
-            read_version(dir.path(), "no-version.json"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(&dir.path().join("numeric.json"), br#"{"version": 123}"#);
-        assert!(matches!(
-            read_version(dir.path(), "numeric.json"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(
-            &dir.path().join("leading-zero.json"),
-            br#"{"version": "01.2.3"}"#,
-        );
-        assert!(matches!(
-            read_version(dir.path(), "leading-zero.json"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(
-            &dir.path().join("empty-version.json"),
-            br#"{"version": "  "}"#,
-        );
-        assert!(matches!(
-            read_version(dir.path(), "empty-version.json"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-    }
-
-    #[test]
-    fn build_catalog_icon_encodes_png_data_url() {
-        let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("icons")).unwrap();
-        write_file(&dir.path().join("icons/logo.png"), b"PNGDATA");
-
-        let icon = build_catalog_icon(dir.path(), "icons/logo.png").unwrap();
-        assert_eq!(icon.icon_type, "data");
-        let payload = icon
-            .data_url
-            .strip_prefix("data:image/png;base64,")
-            .expect("png data URL prefix");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(payload)
-                .unwrap(),
-            b"PNGDATA"
-        );
-    }
-
-    #[test]
-    fn build_catalog_icon_encodes_svg_data_url_case_insensitively() {
-        let dir = tempdir().unwrap();
-        write_file(&dir.path().join("logo.SVG"), b"<svg/>");
-
-        let icon = build_catalog_icon(dir.path(), "logo.SVG").unwrap();
-        let payload = icon
-            .data_url
-            .strip_prefix("data:image/svg+xml;base64,")
-            .expect("svg data URL prefix");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(payload)
-                .unwrap(),
-            b"<svg/>"
-        );
-    }
-
-    #[test]
-    fn build_catalog_icon_rejects_bad_inputs() {
-        let dir = tempdir().unwrap();
-
-        write_file(&dir.path().join("logo.jpg"), b"JPEG");
-        assert!(matches!(
-            build_catalog_icon(dir.path(), "logo.jpg"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(&dir.path().join("empty.png"), b"");
-        assert!(matches!(
-            build_catalog_icon(dir.path(), "empty.png"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        assert!(matches!(
-            build_catalog_icon(dir.path(), "missing.png"),
-            Err(EucliReleaseError::Io { .. })
-        ));
-
-        fs::create_dir_all(dir.path().join("dir.png")).unwrap();
-        assert!(matches!(
-            build_catalog_icon(dir.path(), "dir.png"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        write_file(&dir.path().join("big.png"), &vec![0_u8; 150_000]);
-        assert!(matches!(
-            build_catalog_icon(dir.path(), "big.png"),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        assert!(matches!(
-            build_catalog_icon(dir.path(), "../logo.png"),
-            Err(EucliReleaseError::Validation(_))
         ));
     }
 
@@ -742,20 +545,6 @@ mod tests {
             artifact_facts(&directory),
             Err(EucliReleaseError::Validation(_))
         ));
-    }
-
-    #[test]
-    fn catalog_icon_serializes_with_expected_keys() {
-        let icon = CatalogIcon {
-            icon_type: "data".to_string(),
-            data_url: "data:image/png;base64,AA==".to_string(),
-        };
-        let json = serde_json::to_value(&icon).unwrap();
-        assert_eq!(json["type"], "data");
-        assert_eq!(json["dataUrl"], "data:image/png;base64,AA==");
-
-        let parsed: CatalogIcon = serde_json::from_value(json).unwrap();
-        assert_eq!(parsed, icon);
     }
 
     #[test]
