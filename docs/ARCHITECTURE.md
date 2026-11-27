@@ -1,8 +1,8 @@
-# `eucli-release` Architecture & Specification
+# `eucli-release` Architecture & Specification (v2 — Pure Generic, Portable)
 
-`eucli-release` is a standalone, single-binary Rust CLI tool for **multi-target GitHub Release publishing and static JSON catalog repository management** built on top of the local **`gh` (GitHub CLI)** binary.
+`eucli-release` is a standalone, single-binary, **100% business-agnostic** Rust CLI tool for **transactional GitHub Release publishing and static JSON index repository updates**, built on top of the local **`gh` (GitHub CLI)** binary.
 
-It also owns FastWindow's app-store domain rules (`fw-app.json` manifest validation, store ZIP / exploded packaging, offline verification, catalog v2 schema, and Tauri frontend/Rust dependency parity checking) cleanly separated from `eucli-run` and the `fast-window` host repository.
+It contains **ZERO** domain-specific logic (no FastWindow, no `fw-app.json`, no Tauri, no ZIP unpacking). Domain tools (such as `fw-release-protocol`) prepare/verify their own artifacts and JSON entries, then invoke `eucli-release` as their generic release transaction engine.
 
 ---
 
@@ -11,226 +11,174 @@ It also owns FastWindow's app-store domain rules (`fw-app.json` manifest validat
 - Package name: `eucli-release-cli`
 - Binary name: `eucli-release` (Windows: `eucli-release.exe`)
 - Rust edition: `2021`
-- Dependencies:
-  - `clap = { version = "4", features = ["derive"] }`
-  - `serde = { version = "1", features = ["derive"] }`
-  - `serde_json = "1"`
-  - `toml = "0.8"`
-  - `dirs = "5"`
-  - `thiserror = "2"`
-  - `sha2 = "0.10"`
-  - `hex = "0.4"`
-  - `base64 = "0.22"`
-  - `zip = { version = "2", default-features = false, features = ["deflate"] }`
-  - `time = { version = "0.3", features = ["formatting"] }`
-  - `tempfile = "3"` (used at runtime for packaging & verification temp extraction dirs as well as tests)
+- Dependencies: `clap` (derive), `serde` (derive), `serde_json`, `toml`, `thiserror`, `sha2`, `hex`, `base64`, `time` (formatting)
+- Dev-dependencies: `tempfile`
+- **Removed** (moved to `fw-release-protocol` or dropped for pure portable mode): `dirs`, `zip`, `src/manifest.rs`, `src/deps.rs`, `src/packager.rs`, `src/verify.rs`, `src/catalog.rs`.
 
 ---
 
-## 2. Configuration (`config.toml`)
+## 2. Pure Portable Configuration (`config.toml`)
 
-Config file resolution priority:
-1. Explicit CLI flag `--config <PATH>`
-2. Environment variable `EUCLI_RELEASE_CONFIG` (if set and non-empty)
-3. `<config_dir>/config.toml`, where `<config_dir>` is:
-   - `EUCLI_RELEASE_CONFIG_DIR` env var (if set and non-empty), else
-   - `dirs::config_dir().join("eucli-release")`
+**Pure portable mode ONLY** (no `%APPDATA%`, no `dirs::config_dir`, no config-dir env vars):
+- Priority 1: Explicit CLI flag `--config <PATH>`
+- Priority 2: `<dir_of_current_exe>/config.toml` (via `std::env::current_exe()?.parent()`)
 
 ### `config.toml` Schema
+
+Supports **split Release repository and Index repository** (they may be the same repo or two different repos) and **two standard index modes**:
 
 ```toml
 default_target = "fast-window"
 
+# Mode A: Single-file aggregate JSON array (e.g., catalog.json)
 [targets.fast-window]
-owner = "noelle-silva"
-repo = "fast-window-plugins-download"
-branch = "main"
-catalog_file = "catalog.json"
-catalog_format = "fast-window-v2"
+release_owner = "noelle-silva"
+release_repo = "fast-window-plugins-download"
 tag_template = "v{id}-{version}"
+index_owner = "noelle-silva"
+index_repo = "fast-window-plugins-download"
+index_branch = "main"
+index_mode = "aggregate-array"
+index_file = "catalog.json"
+array_field = "apps"
+id_field = "id"
+version_field = "version"
+sort_by = "name"
+timestamp_field = "generatedAt"
+require_existing_index = true
 
+# Mode B: One JSON file per item (e.g., manifests/{id}.json) in a separate index repo
 [targets.my-tools]
-owner = "noelle-silva"
-repo = "my-tools-releases"
-branch = "main"
-catalog_file = "releases.json"
-catalog_format = "generic-v1"
+release_owner = "noelle-silva"
+release_repo = "my-tools-releases"
 tag_template = "{id}-v{version}"
+index_owner = "noelle-silva"
+index_repo = "eucli-index"
+index_branch = "main"
+index_mode = "per-item-file"
+index_file_template = "manifests/{id}.json"
+version_field = "version"
 ```
 
-- `catalog_format`: enum `CatalogFormat`:
-  - `FastWindowV2` (`"fast-window-v2"`)
-  - `GenericV1` (`"generic-v1"`)
-- `tag_template`: template supporting `{id}` and `{version}` placeholders. Default: `"v{id}-{version}"`.
-- `targets` stored in `BTreeMap<String, TargetConfig>` for deterministic TOML output.
-- No hardcoded GitHub owner/repo inside source code; targets are configured via `config.toml` (managed with `eucli-release target add/remove/list/show`).
+Field rules:
+- `release_owner`, `release_repo`: required non-empty strings (target GitHub repo for Releases & asset uploads).
+- `tag_template`: default `"v{id}-{version}"` (supports `{id}`, `{version}`).
+- `index_owner`, `index_repo`: optional strings; when omitted, default to `release_owner` and `release_repo`.
+- `index_branch`: default `"main"`.
+- `index_mode`: enum `IndexMode`:
+  - `AggregateArray` (`"aggregate-array"`) — updates an array inside a single JSON file (`index_file`).
+  - `PerItemFile` (`"per-item-file"`) — writes/deletes one JSON file per item (`index_file_template`, e.g. `"manifests/{id}.json"`).
+  - `None` (`"none"`) — GitHub Release only, no index repository update.
+- `index_file`: required when `index_mode == AggregateArray` (safe relative path).
+- `array_field`: default `"items"` when `index_mode == AggregateArray`.
+- `id_field`: default `"id"`.
+- `version_field`: optional `Option<String>` (default `Some("version")`). When `Some(f)`, enforces strict ascending SemVer (`new > existing`); `--force` allows overwriting existing release asset, NOT silent catalog downgrade.
+- `sort_by`: optional `Option<String>` (for `AggregateArray`, sorts array entries by this string field ascending, falling back to `id_field`).
+- `timestamp_field`: optional `Option<String>` (for `AggregateArray`, refreshes `root[timestamp_field] = now_rfc3339_utc()`).
+- `require_existing_index`: `bool` (default `false`). When `true` in `AggregateArray` mode, refuses to auto-create a brand new empty file if remote `index_file` returns 404.
+- `index_file_template`: required when `index_mode == PerItemFile` (must contain `{id}`, rendered path must be safe relative path).
 
 ---
 
-## 3. GitHub Backend (`gh` CLI Prerequisite)
+## 3. GitHub Backend (`src/gh.rs`)
 
-`eucli-release` assumes `gh` (GitHub CLI) is installed and authenticated (`gh auth status`).
-All GitHub interactions go through a mockable `GhRunner` trait (`src/gh.rs`):
-
-- **Auth check**: runs `gh auth status` (returns error with clear remediation if `gh` is missing or not logged in).
-- **Release lookup**: `gh api repos/{owner}/{repo}/releases/tags/{tag}` -> `Option<GhRelease>` (`None` on HTTP 404).
-- **Release creation**: `gh api -X POST repos/{owner}/{repo}/releases --input -` with `{ tag_name, name, body, draft: false, prerelease: false }` -> returns `GhRelease { id, tag_name, html_url, upload_url }`.
-- **Release asset list**: `gh api repos/{owner}/{repo}/releases/{release_id}/assets?per_page=100&page={p}` (paginated up to 10 pages).
-- **Release asset upload**:
-  - Refuse overwrite if an asset with identical `asset_name` exists and `force == false`.
-  - When `force == true` and asset exists: upload via `gh release upload <tag> <file> --repo <owner/repo> --clobber` (or delete old + upload). Note: `gh release upload <tag> <file_path> --repo <owner/repo> [--clobber]` handles binary upload cleanly and natively! After upload, re-query assets to get `uploaded_asset_id` and `browser_download_url`.
-- **Release rollback**:
-  - If release was freshly created: `gh api -X DELETE repos/{owner}/{repo}/releases/{release_id}` AND `gh api -X DELETE repos/{owner}/{repo}/git/refs/tags/{tag}` (ignore 404 on tag).
-  - Else if an asset was newly uploaded to an existing release: `gh api -X DELETE repos/{owner}/{repo}/releases/assets/{asset_id}`.
-- **Remote Catalog GET**:
-  - `gh api repos/{owner}/{repo}/contents/{catalog_file}?ref={branch}` -> decodes base64 `content` into JSON + extracts blob `sha`. Returns `None` on 404.
-- **Remote Catalog PUT (Optimistic Concurrency)**:
-  - Encodes pretty JSON (`serde_json::to_string_pretty` + `"\n"`) as standard base64.
-  - `gh api -X PUT repos/{owner}/{repo}/contents/{catalog_file} --input -` with `{ message, content, branch, sha? }`.
-  - Returns `commit.html_url`.
-  - On HTTP 409 Conflict during catalog update flows, caller retries fetch-mutate-put up to 3 times.
+Powered by local `gh` CLI (with Windows `.exe` -> `.cmd` -> `.bat` `PATH` shim resolution & optional `EUCLI_RELEASE_GH_BIN` override for testing).
+`GhRunner` trait supports:
+- `check_auth`
+- `get_release_by_tag`, `create_release`, `list_release_assets`, `upload_release_asset`, `delete_release`, `delete_tag`, `delete_release_asset`
+- `get_repo_file`, `put_repo_file` (with HTTP 409 -> `EucliReleaseError::Conflict`), `delete_repo_file` (needed for `per-item-file` unpublish via `gh api -X DELETE repos/{owner}/{repo}/contents/{path} --input -` with `{ message, sha, branch }`)
 
 ---
 
-## 4. Shared Value Rules (`src/common.rs`)
+## 4. Generic Index Engine (`src/index.rs`)
 
-Exact parity with `legacy/modules/fast-window-dev-store-common.mjs`:
-- `is_safe_id(value: &str) -> bool`: trimmed value non-empty and matches `^[A-Za-z0-9_-]+$`.
-- `parse_semver_strict(raw: &str) -> Option<String>`: trimmed value matches `^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$` (3 numeric segments, no leading zeros).
-- `compare_semver_strict(left: &str, right: &str) -> Result<std::cmp::Ordering>`: validates both via `parse_semver_strict` and compares `(major, minor, patch)`.
-- `normalize_relative_path(value: &str, field: &str) -> Result<String>`: trims, replaces `\` with `/`, rejects empty, absolute (`/`, `C:`), and segments `""`, `"."`, `".."`.
-- `sha256_file_hex(path: &Path) -> Result<String>`: streaming SHA-256 lowercase 64-char hex.
-- `read_version(root: &Path, version_source: &str) -> Result<String>`: reads JSON file at `root/version_source`, extracts string `"version"`, validates via `parse_semver_strict`.
-- `build_catalog_icon(root: &Path, icon_rel: &str) -> Result<CatalogIcon>`: validates `.png` (`image/png`) or `.svg` (`image/svg+xml`), non-empty file, base64 data URL `data:<mime>;base64,<b64>`, length `<= 200_000`. Returns `CatalogIcon { icon_type: "data", data_url }`.
-- `artifact_facts(artifact_path: &Path) -> Result<ArtifactFacts>`: verifies existing non-empty file, returns `{ path, file_name, size_bytes, sha256 }`.
-- `now_rfc3339_utc() -> String`: current UTC timestamp in RFC3339 format (e.g. `2026-11-25T10:00:00.000Z`).
+### Placeholder Rendering (`render_entry_template`)
+Given a user-supplied JSON entry (`Value`) and `ReleaseContext { id, version, tag, release_url, generated_at, assets }`:
+- Primary asset = `assets[0]` (when at least 1 asset is uploaded):
+  - `{{id}}`, `{{version}}`, `{{tag}}`, `{{releaseUrl}}`, `{{generatedAt}}`
+  - `{{downloadUrl}}`, `{{sha256}}`, `{{fileName}}`
+  - Exact string `"{{sizeBytes}}"` -> JSON integer `Value::Number(primary.size_bytes.into())`
+- Multi-asset indexed placeholders also supported: `{{assets[0].downloadUrl}}`, `{{assets[1].sha256}}`, `"{{assets[0].sizeBytes}}"`, etc.
+- Exact string `"{{assets}}"` -> JSON array of all uploaded asset objects `[{ name, downloadUrl, sha256, sizeBytes }]`.
 
----
-
-## 5. App Manifest (`fw-app.json`) & Dependency Parity (`src/manifest.rs`, `src/deps.rs`)
-
-### `fw-app.json` Whitelist Rules (100% parity with `legacy/modules/fast-window-dev-app-manifest.mjs`)
-- Located at `<app_dir>/.fast-window-dev-protocol/fw-app.json` (fallback `<app_dir>/fw-app.json` if protocol subdir absent).
-- Strict key whitelists at every level (any unknown key is rejected):
-  - Top-level: `type`, `id`, `name`, `description`, `versionSource`, `package`, `service`, `commands`, `reservedNameExemptions`
-  - `package`: `windowsExecutable`, `icon`
-  - `commands[*]`: `id`, `title`
-  - `service`: `start`, `ready`, `stop`
-  - `service.start`: `args`, `environment`
-  - `service.ready`: `type`, `match`, `timeoutSeconds`
-  - `service.stop`: `type`
-  - `reservedNameExemptions[*]`: `name`, `reason`
-- `type` MUST be `"desktop-app"` or `"service-app"`.
-- `desktop-app`: MUST NOT have `service`.
-- `service-app`: MUST have `service`:
-  - `ready`: required; `type == "log"`, `match` non-empty trimmed string, `timeoutSeconds` optional positive integer (`> 0`).
-  - `stop`: required; `type == "terminate"`.
-  - `start`: optional; `args` optional array of strings; `environment` optional map of strings where key is non-empty and contains no `'='` or `'\0'`, and value contains no `'\0'`.
-- `package.windowsExecutable`: relative safe path ending in `.exe` (case-insensitive).
-- `package.icon`: relative safe path ending in `.png` or `.svg` (case-insensitive).
-- `commands`: optional array; unique `is_safe_id(id)`, non-empty `title`, `title.chars().count() <= 80`.
-- `reservedNameExemptions`: optional array of `{ name, reason }`; `name` non-empty single segment (not `.`, `..`, no `/`, `\`), no duplicates, `reason` non-empty.
-
-### Dependency Parity (`src/deps.rs`, 100% parity with `legacy/modules/fast-window-dev-dependency-parity.mjs`)
-- Compares `@tauri-apps/*` in `<app_dir>/package.json` (`dependencies` + `devDependencies`) against `src-tauri/Cargo.lock`:
-  - `@tauri-apps/api` and `@tauri-apps/cli` -> Rust crate `tauri`
-  - `@tauri-apps/plugin-X` -> Rust crate `tauri-plugin-X`
-  - Status per package: `Unbound` (crate missing), `Drift` (installed version in `node_modules` has different `major.minor` than crate), `Loose` (range is neither `~...` nor exact `x.y.z`), `Ok`.
-
----
-
-## 6. Catalog Schemas (`src/catalog.rs`)
-
-### Format 1: `fast-window-v2` (100% parity with `legacy/modules/fast-window-dev-store-catalog.mjs`)
-- JSON object with `catalogVersion == 2`, `generatedAt`, optional `host` (strictly validated: `id == "fast-window"`, `name` non-empty, strict semver `version`, `platforms.windows.installerType == "msi"`, `https://` `downloadUrl`, 64-hex `sha256`, optional non-negative `sizeBytes`), `apps` array, `plugins` array.
-- `apps` and `plugins` sorted by `name` ascending.
-- Version policy: if app `id` already exists, new version MUST be strictly greater (`cmp == Greater`); equal or lower returns an error.
-- `upsert_fw_app` & `remove_fw_app`.
-
-### Format 2: `generic-v1`
+### Default Entry Builder (`build_default_entry`)
+When `--entry` / `--entry-json` is NOT supplied, builds a clean generic entry:
 ```json
 {
-  "catalogVersion": 1,
-  "generatedAt": "2026-11-25T10:00:00Z",
-  "items": [
+  "id": "<id>",
+  "name": "<name or id>",
+  "description": "<optional>",
+  "version": "<version>",
+  "tag": "<tag>",
+  "updatedAt": "<generated_at>",
+  "assets": [
     {
-      "id": "my-tool",
-      "name": "My Tool",
-      "description": "Tool description",
-      "version": "1.0.0",
-      "tag": "my-tool-v1.0.0",
-      "assets": [
-        {
-          "name": "my-tool_1.0.0_windows-x64.zip",
-          "platform": "windows",
-          "downloadUrl": "https://github.com/owner/repo/releases/download/my-tool-v1.0.0/my-tool_1.0.0_windows-x64.zip",
-          "sha256": "...",
-          "sizeBytes": 12345
-        }
-      ]
+      "name": "<file_name>",
+      "downloadUrl": "<download_url>",
+      "sha256": "<sha256>",
+      "sizeBytes": 12345
     }
   ]
 }
 ```
-- `items` sorted by `id` ascending.
-- Same strict SemVer ascending policy (no overwrite/downgrade unless `force`? Version policy strictly rejects overwrite/downgrade just like `fast-window-v2`!).
-- `upsert_generic_item` & `remove_generic_item`.
+
+### Mode A: `aggregate-array`
+- Preserves ALL top-level fields of the existing JSON object verbatim (never drops unknown fields like `catalogVersion`, `host`, `plugins`!).
+- Validates `root[array_field]` is a JSON array (if remote was 404 and `!require_existing_index`, initializes `{ "<array_field>": [] }`).
+- Enforces strict ascending SemVer if `version_field` is `Some(vf)` and an entry with matching `id_field == id` already exists.
+- Upserts entry (replacing existing item with matching `id_field`), sorts array by `sort_by` (fallback `id_field`) ascending, updates `root[timestamp_field]` if configured.
+- Remove: finds matching item by `id_field` (errors if absent), removes it, refreshes `timestamp_field`, returns `(next_root, removed_value)`.
+
+### Mode B: `per-item-file`
+- Path: `render_template(index_file_template, id, version)` validated via `normalize_relative_path`.
+- If remote file already exists and `version_field` is `Some(vf)`, enforces strict ascending SemVer against existing JSON's `vf`.
+- Returns rendered entry JSON directly as the new file content.
+- Remove: verifies remote file exists, deletes it via `gh.delete_repo_file` (with `sha` optimistic concurrency).
 
 ---
 
-## 7. Store Packager & Offline Verifier (`src/packager.rs`, `src/verify.rs`)
+## 5. Atomic Publish & Unpublish Transactions (`src/ops.rs`)
 
-- **Packager (`pack_store_package`)**:
-  - Reads source `fw-app.json` and `versionSource`.
-  - Unpacks input raw `.zip` into temp dir (rejecting unsafe paths `/`, `C:`, `..`).
-  - Copies icon file to `assets/<basename>` inside unpacked tree.
-  - Writes store `fw-app.json` (with concrete `version`, `package.icon = "assets/<basename>"`, omitting `versionSource` and `reservedNameExemptions`, preserving `type`, `id`, `name`, optional `description`, `package`, optional `service`, optional non-empty `commands`).
-  - If `form == Exploded`: overlay-copies tree into `out_dir` (overwriting matching files, preserving unrelated files/dirs in `out_dir`).
-  - If `form == Archive`: packs tree deterministically (sorted paths, deflate) into `<out_dir>/<input_zip_filename>` and computes `sha256` & `size_bytes`.
-- **Verifier (`verify_store_package`)**:
-  - Offline checks on store `.zip` (if `--zip` omitted, picks most-recently-modified file in `<protocol_dir>/dist`):
-    1. Unpacks zip safely to temp dir.
-    2. Parses inner `fw-app.json` and compares semantically against source manifest + `versionSource` (normalized commands, exact `service`, exact `windowsExecutable`, `icon == "assets/<basename>"`, exact `version`).
-    3. Icon file exists inside package and is non-empty.
-    4. Executable file exists inside package.
-    5. Reserved `data` directory absent inside package unless explicitly listed in `reservedNameExemptions`.
-    6. Optional: if `--catalog <local.json>` given, checks matching app entry version & `platforms.windows.sha256`.
+- **`publish`**:
+  1. Resolve target (from `config.toml` or ad-hoc `--release-repo owner/repo`). Apply optional CLI overrides (`--release-repo`, `--index-repo`, `--index-branch`, `--tag`).
+  2. Validate `id`, `version` (strict SemVer), and compute `artifact_facts` for all `--asset <PATH>` files (1 or more).
+  3. Check `gh.check_auth()`.
+  4. Pre-flight check remote index (if `index_mode != None`): read existing index file and validate SemVer policy BEFORE uploading any GitHub Release!
+  5. If `--dry-run`: render entry & preview result without mutating GitHub.
+  6. Upload release + all assets to `release_owner/release_repo` (if uploading asset #2 fails, roll back newly created release / previously uploaded assets!).
+  7. If `index_mode != None`: update index repo (`index_owner/index_repo@index_branch`) with up to 3 attempts on HTTP 409 Conflict.
+  8. If index write fails permanently: roll back ALL uploaded assets / newly created release cleanly!
+- **`unpublish`**:
+  - Supports `aggregate-array` (removes item from JSON array and PUTs with 409 retry) and `per-item-file` (DELETEs item file via Contents API). Supports `--dry-run`.
 
 ---
 
-## 8. CLI Interface (`eucli-release`)
+## 6. CLI Interface (`eucli-release`)
 
-Global options:
+Global flags:
 - `--config <PATH>`
 - `--target <NAME>`
 
 Subcommands:
-1. `eucli-release target <list|add|remove|show|set-default>`
-2. `eucli-release pack --app-dir <DIR> --input <RAW_ZIP> [--form archive|exploded] [--out-dir <DIR>] [--json]`
-3. `eucli-release verify --app-dir <DIR> [--zip <ZIP>] [--catalog <CATALOG_JSON>] [--json]`
-4. `eucli-release publish`
-   - FastWindow mode: `--app-dir <DIR>` (or `--app <ID>`, resolved via `eucli-run path <ID>`) + `--zip <STORE_ZIP>` (defaults to latest in `dist/`) + `[--force] [--dry-run] [--json]`
-   - Generic mode: `--id <ID> --version <X.Y.Z> --file <FILE> [--name <NAME>] [--description <DESC>] [--platform <PLATFORM>] [--force] [--dry-run] [--json]`
-5. `eucli-release unpublish (--id <ID> | --app-dir <DIR> | --app <ID>) [--dry-run] [--json]`
-6. `eucli-release check-deps (--app-dir <DIR> | --registry <PATH>) [--json]`
+1. `eucli-release target list|show|add|remove|set-default`
+   - `add <NAME> --release-repo <owner/repo> [--index-repo <owner/repo>] [--index-branch main] [--index-mode aggregate-array|per-item-file|none] [--index-file <path>] [--index-file-template <tpl>] [--array-field items] [--id-field id] [--version-field version] [--sort-by <field>] [--timestamp-field <field>] [--require-existing-index] [--tag-template "v{id}-{version}"] [--default]`
+2. `eucli-release publish --id <ID> --version <X.Y.Z> --asset <FILE>... [--entry <JSON_FILE> | --entry-json <JSON>] [--name <NAME>] [--description <DESC>] [--release-repo <owner/repo>] [--index-repo <owner/repo>] [--index-branch <BRANCH>] [--tag <TAG>] [--no-index] [--force] [--dry-run] [--json]`
+3. `eucli-release unpublish --id <ID> [--index-repo <owner/repo>] [--index-branch <BRANCH>] [--dry-run] [--json]`
+4. `eucli-release index show [--id <ID>] [--json]` — Read-only inspection of current remote index file (or single item in `per-item-file` mode).
 
 ---
 
-## 9. Rust Module Layout
+## 7. Rust Module Layout
 
 ```text
 src/
 ├── lib.rs
 ├── main.rs
-├── error.rs      # EucliReleaseError
-├── common.rs     # SemVer, safe ID, safe relative path, SHA-256, version reader, icon builder, artifact facts
-├── config.rs     # Multi-target config.toml CRUD & path resolution
-├── gh.rs         # GhRunner trait + real gh CLI backend (releases + contents API)
-├── manifest.rs   # fw-app.json strict parser & validator
-├── deps.rs       # Tauri npm vs Cargo.lock minor version parity checker
-├── catalog.rs    # fast-window-v2 & generic-v1 catalog operations
-├── packager.rs   # Store package builder (archive ZIP & exploded overlay)
-├── verify.rs     # Offline store package verifier
-├── ops.rs        # High-level publish & unpublish flows with atomic rollback & 409 retry
-└── cli.rs        # clap CLI definitions and handlers
+├── error.rs
+├── common.rs
+├── config.rs
+├── gh.rs
+├── index.rs
+├── ops.rs
+└── cli.rs
 ```
