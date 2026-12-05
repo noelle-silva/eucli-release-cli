@@ -1,0 +1,13 @@
+{
+  "id": "eucli-release",
+  "name": "eucli-release",
+  "description": "Generic transactional GitHub Release publisher and static JSON index maintainer",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "eucli-release.exe",
+    "include": ["README.md"]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}
