@@ -5,6 +5,7 @@
   "versionSource": "Cargo.toml",
   "package": {
     "windowsExecutable": "eucli-release.exe",
+    "linuxExecutable": "eucli-release",
     "include": ["README.md"]
   },
   "verify": {

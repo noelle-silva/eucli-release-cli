@@ -21,7 +21,7 @@ use crate::error::{EucliReleaseError, Result};
 const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// Standard index update strategy for a target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IndexMode {
     /// Update an array inside a single JSON file (`index_file`).
@@ -29,13 +29,8 @@ pub enum IndexMode {
     /// Write/delete one JSON file per item (`index_file_template`).
     PerItemFile,
     /// GitHub Release only; no index repository update.
+    #[default]
     None,
-}
-
-impl Default for IndexMode {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 /// A publish target: release repository, optional split index repository and
