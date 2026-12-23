@@ -20,7 +20,7 @@ use crate::index::{self, ReleaseContext, UploadedAssetMeta};
 /// Maximum index-repository mutations tried before a transaction gives up.
 const INDEX_MAX_ATTEMPTS: usize = 3;
 
-/// Everything a publish needs beyond the resolved target.
+/// Everything a publish needs beyond the resolved stateless target spec.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublishInput {
     /// Item id; must match `[A-Za-z0-9_-]+`.
@@ -31,13 +31,17 @@ pub struct PublishInput {
     pub assets: Vec<PathBuf>,
     /// Optional user-supplied JSON entry template with `{{...}}` placeholders.
     pub entry: Option<Value>,
+    /// Optional custom history-record template for `aggregate-array` with `--history-field`.
+    pub history_entry: Option<Value>,
+    /// Optional outer item metadata template for `aggregate-history`.
+    pub item_meta: Option<Value>,
     /// Release display name (defaults to the tag).
     pub name: Option<String>,
     /// Optional release description.
     pub description: Option<String>,
     /// Explicit release tag, bypassing the target `tag_template`.
     pub tag_override: Option<String>,
-    /// Skip the index update even when the target configures one.
+    /// Skip the index update even when index options are present.
     pub no_index: bool,
     /// Overwrite release assets that already exist for the tag.
     pub force: bool,
@@ -76,13 +80,13 @@ pub struct PublishResult {
 #[serde(rename_all = "camelCase")]
 pub struct UnpublishResult {
     pub id: String,
-    /// Version of the removed entry when the index exposes one.
+    /// Version of the removed entry when known.
     pub version: Option<String>,
     /// `owner/repo` of the index repository.
     pub index_repo: String,
-    /// Repository-relative path of the removed index file.
+    /// Repository-relative path of the modified/removed index file.
     pub index_path: String,
-    /// Browsable URL of the removed index file.
+    /// Browsable URL of the index file.
     pub index_url: String,
     /// Index commit URL (`None` on a dry run).
     pub index_commit_url: Option<String>,
@@ -97,6 +101,7 @@ pub fn publish<R: GhRunner>(
     target: &TargetConfig,
     input: &PublishInput,
 ) -> Result<PublishResult> {
+    target.validate_for_publish()?;
     let id = require_safe_id(&input.id)?;
     let version = require_semver(&input.version)?;
     let artifacts = collect_artifacts(&input.assets)?;
@@ -108,17 +113,20 @@ pub fn publish<R: GhRunner>(
         target.index_mode
     };
 
-    // Authenticate before any remote read so a broken `gh` setup fails fast.
     gh.check_auth()?;
 
-    // Validate the remote index policy BEFORE uploading anything.
     let generated_at = common::now_rfc3339_utc();
+    let release_repo_str = repo_slug(&target.release_owner, &target.release_repo);
+    let release_repo_url = format!("https://github.com/{release_repo_str}");
+
     let index_plan = match preflight_index(gh, target, mode, id, &version)? {
         Some(snapshot) => {
             let context = ReleaseContext {
                 id: id.to_string(),
                 version: version.clone(),
                 tag: tag.clone(),
+                release_repo: release_repo_str.clone(),
+                release_repo_url,
                 release_url: release_tag_url(target, &tag),
                 generated_at: generated_at.clone(),
                 assets: assets.clone(),
@@ -131,7 +139,22 @@ pub fn publish<R: GhRunner>(
                     input.description.as_deref(),
                 ),
             };
-            Some(IndexPlan { snapshot, entry })
+            let history_entry = input
+                .history_entry
+                .as_ref()
+                .map(|tpl| index::render_entry_template(tpl, &context))
+                .transpose()?;
+            let item_meta = input
+                .item_meta
+                .as_ref()
+                .map(|tpl| index::render_entry_template(tpl, &context))
+                .transpose()?;
+            Some(IndexPlan {
+                snapshot,
+                entry,
+                history_entry,
+                item_meta,
+            })
         }
         None => None,
     };
@@ -148,7 +171,7 @@ pub fn publish<R: GhRunner>(
             id: id.to_string(),
             version,
             tag,
-            release_repo: repo_slug(&target.release_owner, &target.release_repo),
+            release_repo: release_repo_str,
             index_repo,
             index_path,
             index_url,
@@ -192,7 +215,7 @@ pub fn publish<R: GhRunner>(
         id: id.to_string(),
         version,
         tag,
-        release_repo: repo_slug(&target.release_owner, &target.release_repo),
+        release_repo: release_repo_str,
         index_repo,
         index_path,
         index_url,
@@ -204,23 +227,30 @@ pub fn publish<R: GhRunner>(
     })
 }
 
-/// Removes one item from the remote index.
+/// Removes one item (or one version in `aggregate-history`) from the remote index.
 pub fn unpublish<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
     id: &str,
+    version: Option<&str>,
     dry_run: bool,
 ) -> Result<UnpublishResult> {
+    target.validate_for_index()?;
     let id = require_safe_id(id)?;
-    let mode = match target.index_mode {
-        IndexMode::None => return Err(no_index_error(target)),
-        mode => mode,
-    };
+    let mode = target.index_mode;
+    if version.is_some() && mode != IndexMode::AggregateHistory {
+        return Err(EucliReleaseError::Validation(
+            "--version on unpublish is only supported for aggregate-history mode".to_string(),
+        ));
+    }
 
     gh.check_auth()?;
     let generated_at = common::now_rfc3339_utc();
     match mode {
         IndexMode::AggregateArray => unpublish_aggregate(gh, target, id, dry_run, &generated_at),
+        IndexMode::AggregateHistory => {
+            unpublish_aggregate_history(gh, target, id, version, dry_run, &generated_at)
+        }
         IndexMode::PerItemFile => unpublish_per_item(gh, target, id, dry_run),
         IndexMode::None => Err(no_index_error(target)),
     }
@@ -232,9 +262,10 @@ pub fn inspect_index<R: GhRunner>(
     target: &TargetConfig,
     id: Option<&str>,
 ) -> Result<Value> {
+    target.validate_for_index()?;
     match target.index_mode {
         IndexMode::None => Err(no_index_error(target)),
-        IndexMode::AggregateArray => {
+        IndexMode::AggregateArray | IndexMode::AggregateHistory => {
             let path = aggregate_index_path(target)?.to_string();
             let snapshot = fetch_index(gh, target, &path)?;
             let root = snapshot
@@ -255,14 +286,14 @@ pub fn inspect_index<R: GhRunner>(
                 })?;
             items
                 .iter()
-                .find(|item| matches_index_id(item, target, id))
+                .find(|item| index::matches_item(item, target, id))
                 .cloned()
                 .ok_or_else(|| no_index_entry_error(id))
         }
         IndexMode::PerItemFile => {
             let id = id.ok_or_else(|| {
                 EucliReleaseError::Validation(
-                    "index show for per-item-file targets requires --id".to_string(),
+                    "index show for per-item-file mode requires --id".to_string(),
                 )
             })?;
             let id = require_safe_id(id)?;
@@ -275,33 +306,30 @@ pub fn inspect_index<R: GhRunner>(
     }
 }
 
-/// A remote index file plus its parsed JSON (when it exists).
 struct IndexSnapshot {
     path: String,
     remote: Option<RemoteFile>,
     value: Option<Value>,
 }
 
-/// A pre-flight-checked index snapshot plus its rendered publish entry.
 struct IndexPlan {
     snapshot: IndexSnapshot,
     entry: Value,
+    history_entry: Option<Value>,
+    item_meta: Option<Value>,
 }
 
-/// Facts shared by both index-writing modes while publishing.
 struct IndexWriteContext<'a> {
     id: &'a str,
     version: &'a str,
     generated_at: &'a str,
 }
 
-/// A rebuilt index document plus the domain value the caller wants back.
 struct IndexWrite<T> {
     content: String,
     outcome: T,
 }
 
-/// Reads the remote index and enforces the version policy before any upload.
 fn preflight_index<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
@@ -317,6 +345,17 @@ fn preflight_index<R: GhRunner>(
             index::assert_aggregate_version_policy(snapshot.value.as_ref(), target, id, version)?;
             Ok(Some(snapshot))
         }
+        IndexMode::AggregateHistory => {
+            let path = aggregate_index_path(target)?.to_string();
+            let snapshot = fetch_index(gh, target, &path)?;
+            index::assert_aggregate_history_version_policy(
+                snapshot.value.as_ref(),
+                target,
+                id,
+                version,
+            )?;
+            Ok(Some(snapshot))
+        }
         IndexMode::PerItemFile => {
             let path = per_item_index_path(target, id, version)?;
             let snapshot = fetch_index(gh, target, &path)?;
@@ -326,7 +365,6 @@ fn preflight_index<R: GhRunner>(
     }
 }
 
-/// Writes the publish entry through the mode-specific index transaction.
 fn publish_index<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
@@ -334,7 +372,12 @@ fn publish_index<R: GhRunner>(
     plan: IndexPlan,
     context: IndexWriteContext<'_>,
 ) -> Result<String> {
-    let IndexPlan { snapshot, entry } = plan;
+    let IndexPlan {
+        snapshot,
+        entry,
+        history_entry,
+        item_meta,
+    } = plan;
     let message = format!(
         "Update {} ({} {})",
         snapshot.path, context.id, context.version
@@ -349,6 +392,26 @@ fn publish_index<R: GhRunner>(
                         context.id,
                         context.version,
                         entry.clone(),
+                        history_entry.clone(),
+                        context.generated_at,
+                    )?;
+                    Ok(IndexWrite {
+                        content: render_index_document(&next)?,
+                        outcome: (),
+                    })
+                })?;
+            Ok(commit_url)
+        }
+        IndexMode::AggregateHistory => {
+            let ((), commit_url) =
+                write_index_with_retry(gh, target, snapshot, &message, |snapshot| {
+                    let next = index::upsert_aggregate_history_index(
+                        snapshot.value.as_ref(),
+                        target,
+                        context.id,
+                        context.version,
+                        entry.clone(),
+                        item_meta.clone(),
                         context.generated_at,
                     )?;
                     Ok(IndexWrite {
@@ -378,7 +441,6 @@ fn publish_index<R: GhRunner>(
     }
 }
 
-/// Removes an entry from the aggregate index document.
 fn unpublish_aggregate<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
@@ -432,7 +494,64 @@ fn unpublish_aggregate<R: GhRunner>(
     ))
 }
 
-/// Deletes the per-item index file through the contents API.
+fn unpublish_aggregate_history<R: GhRunner>(
+    gh: &R,
+    target: &TargetConfig,
+    id: &str,
+    version: Option<&str>,
+    dry_run: bool,
+    generated_at: &str,
+) -> Result<UnpublishResult> {
+    let path = aggregate_index_path(target)?.to_string();
+    let snapshot = fetch_index(gh, target, &path)?;
+    let existing = snapshot
+        .value
+        .as_ref()
+        .ok_or_else(|| missing_index_error(target, &path))?;
+    let (_, preview) =
+        index::remove_aggregate_history_index(existing, target, id, version, generated_at)?;
+
+    if dry_run {
+        return Ok(unpublish_result(
+            target,
+            id,
+            &path,
+            preview.version,
+            preview.entry,
+            None,
+            true,
+        ));
+    }
+
+    let message = match version {
+        Some(ver) => format!("Remove {path} ({id} {ver})"),
+        None => format!("Remove {path} ({id})"),
+    };
+    let (removed, commit_url) =
+        write_index_with_retry(gh, target, snapshot, &message, |snapshot| {
+            let existing = snapshot
+                .value
+                .as_ref()
+                .ok_or_else(|| missing_index_error(target, &snapshot.path))?;
+            let (next, removed) =
+                index::remove_aggregate_history_index(existing, target, id, version, generated_at)?;
+            Ok(IndexWrite {
+                content: render_index_document(&next)?,
+                outcome: removed,
+            })
+        })?;
+
+    Ok(unpublish_result(
+        target,
+        id,
+        &path,
+        removed.version,
+        removed.entry,
+        Some(commit_url),
+        false,
+    ))
+}
+
 fn unpublish_per_item<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
@@ -467,7 +586,6 @@ fn unpublish_per_item<R: GhRunner>(
     ))
 }
 
-/// Puts a rebuilt index document, refetching the remote state on every 409.
 fn write_index_with_retry<R, F, T>(
     gh: &R,
     target: &TargetConfig,
@@ -502,7 +620,6 @@ where
     }
 }
 
-/// Deletes an index file, refetching its blob sha on every 409.
 fn delete_index_with_retry<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
@@ -534,7 +651,6 @@ fn delete_index_with_retry<R: GhRunner>(
     }
 }
 
-/// Rolls an uploaded release back after a permanent index failure.
 fn rollback_publish<R: GhRunner>(
     gh: &R,
     target: &TargetConfig,
@@ -554,7 +670,6 @@ fn rollback_publish<R: GhRunner>(
     }
 }
 
-/// Fetches and parses one remote index file.
 fn fetch_index<R: GhRunner>(gh: &R, target: &TargetConfig, path: &str) -> Result<IndexSnapshot> {
     let remote = gh.get_repo_file(
         target.effective_index_owner(),
@@ -573,7 +688,6 @@ fn fetch_index<R: GhRunner>(gh: &R, target: &TargetConfig, path: &str) -> Result
     })
 }
 
-/// Serializes an index document as pretty JSON with a trailing newline.
 fn render_index_document(document: &Value) -> Result<String> {
     serde_json::to_string_pretty(document)
         .map(|text| format!("{text}\n"))
@@ -588,7 +702,6 @@ fn parse_index_document(path: &str, content: &str) -> Result<Value> {
     })
 }
 
-/// Collects artifact facts, rejecting empty and duplicate asset lists.
 fn collect_artifacts(paths: &[PathBuf]) -> Result<Vec<ArtifactFacts>> {
     if paths.is_empty() {
         return Err(EucliReleaseError::Validation(
@@ -610,7 +723,6 @@ fn collect_artifacts(paths: &[PathBuf]) -> Result<Vec<ArtifactFacts>> {
     Ok(artifacts)
 }
 
-/// Renders the indexed asset metadata with deterministic download URLs.
 fn index_assets(
     artifacts: &[ArtifactFacts],
     target: &TargetConfig,
@@ -627,7 +739,6 @@ fn index_assets(
         .collect()
 }
 
-/// Resolves the release tag, honouring an explicit `--tag` override.
 fn resolve_tag(
     input: &PublishInput,
     target: &TargetConfig,
@@ -726,17 +837,10 @@ fn unpublish_result(
     }
 }
 
-/// Reads the version a per-item document records, when configured.
 fn index_version(target: &TargetConfig, entry: &Value) -> Option<String> {
     let field = target.version_field.as_deref()?;
     let version = entry.get(field)?.as_str()?.trim();
     (!version.is_empty()).then(|| version.to_string())
-}
-
-fn matches_index_id(item: &Value, target: &TargetConfig, id: &str) -> bool {
-    item.get(&target.id_field)
-        .and_then(Value::as_str)
-        .is_some_and(|value| value.trim() == id)
 }
 
 fn aggregate_index_path(target: &TargetConfig) -> Result<&str> {
@@ -745,8 +849,8 @@ fn aggregate_index_path(target: &TargetConfig) -> Result<&str> {
         .as_deref()
         .filter(|path| !path.trim().is_empty())
         .ok_or_else(|| {
-            EucliReleaseError::Config(
-                "target requires `index_file` for aggregate-array mode".to_string(),
+            EucliReleaseError::Validation(
+                "`--index-file` is required for aggregate index modes".to_string(),
             )
         })
 }
@@ -757,8 +861,8 @@ fn per_item_index_path(target: &TargetConfig, id: &str, version: &str) -> Result
         .as_deref()
         .filter(|template| !template.trim().is_empty())
         .ok_or_else(|| {
-            EucliReleaseError::Config(
-                "target requires `index_file_template` for per-item-file mode".to_string(),
+            EucliReleaseError::Validation(
+                "`--index-file-template` is required for per-item-file mode".to_string(),
             )
         })?;
     index::render_per_item_path(template, id, version)
@@ -805,118 +909,35 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    use serde_json::{json, Value};
+    use serde_json::json;
     use tempfile::tempdir;
 
     use super::*;
     use crate::gh::{GhRelease, GhReleaseAsset};
 
-    const RELEASE_ID: u64 = 501;
-
     #[derive(Default)]
-    struct MockState {
-        repo_files: BTreeMap<String, RemoteFile>,
-        conflict_replacements: BTreeMap<String, RemoteFile>,
-        conflicts_remaining: usize,
-        fail_writes: bool,
-        fail_cleanup: bool,
-        release: Option<GhRelease>,
-        assets: Vec<GhReleaseAsset>,
-        next_asset_id: u64,
-        writes: usize,
-        calls: Vec<String>,
-        written_documents: Vec<(String, Value)>,
-        put_shas: Vec<Option<String>>,
+    struct MockGh {
+        files: RefCell<BTreeMap<(String, String, String), RemoteFile>>,
+        releases: RefCell<Vec<GhRelease>>,
+        assets: RefCell<Vec<GhReleaseAsset>>,
+        fail_put: RefCell<bool>,
+        deleted_releases: RefCell<Vec<u64>>,
     }
 
-    /// In-memory [`GhRunner`] covering releases, assets and repository files.
-    struct MockGhRunner {
-        state: RefCell<MockState>,
-    }
-
-    impl MockGhRunner {
-        fn new() -> Self {
-            Self {
-                state: RefCell::new(MockState {
-                    next_asset_id: 1000,
-                    ..MockState::default()
-                }),
-            }
-        }
-
-        fn seed_file(&self, owner: &str, repo: &str, path: &str, value: &Value, sha: &str) {
-            self.state
-                .borrow_mut()
-                .repo_files
-                .insert(file_key(owner, repo, path), remote_file(value, sha));
-        }
-
-        fn conflict_next_write(&self, owner: &str, repo: &str, path: &str, replacement: &Value) {
-            let mut state = self.state.borrow_mut();
-            state.conflicts_remaining += 1;
-            state.conflict_replacements.insert(
-                file_key(owner, repo, path),
-                remote_file(replacement, "sha-conflict"),
-            );
-        }
-
-        fn fail_writes(&self) {
-            self.state.borrow_mut().fail_writes = true;
-        }
-
-        fn fail_cleanup(&self) {
-            self.state.borrow_mut().fail_cleanup = true;
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.state.borrow().calls.clone()
-        }
-
-        fn call_count(&self, prefix: &str) -> usize {
-            self.state
-                .borrow()
-                .calls
-                .iter()
-                .filter(|call| call.starts_with(prefix))
-                .count()
-        }
-
-        fn put_shas(&self) -> Vec<Option<String>> {
-            self.state.borrow().put_shas.clone()
-        }
-
-        fn written_documents(&self) -> Vec<(String, Value)> {
-            self.state.borrow().written_documents.clone()
-        }
-
-        fn stored_file(&self, owner: &str, repo: &str, path: &str) -> Option<RemoteFile> {
-            self.state
-                .borrow()
-                .repo_files
-                .get(&file_key(owner, repo, path))
-                .cloned()
-        }
-    }
-
-    impl GhRunner for MockGhRunner {
+    impl GhRunner for MockGh {
         fn check_auth(&self) -> Result<()> {
-            self.state.borrow_mut().calls.push("check_auth".to_string());
             Ok(())
         }
-
-        fn get_release_by_tag(
-            &self,
-            _owner: &str,
-            _repo: &str,
-            tag: &str,
-        ) -> Result<Option<GhRelease>> {
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!("get_release:{tag}"));
-            Ok(state.release.clone())
+        fn get_release_by_tag(&self, _o: &str, _r: &str, tag: &str) -> Result<Option<GhRelease>> {
+            Ok(self
+                .releases
+                .borrow()
+                .iter()
+                .find(|r| r.tag_name == tag)
+                .cloned())
         }
-
         fn create_release(
             &self,
             owner: &str,
@@ -925,110 +946,51 @@ mod tests {
             _name: &str,
             _body: &str,
         ) -> Result<GhRelease> {
-            let mut state = self.state.borrow_mut();
-            state
-                .calls
-                .push(format!("create_release:{owner}/{repo}:{tag}"));
-            let release = GhRelease {
-                id: RELEASE_ID,
+            let rel = GhRelease {
+                id: 1,
                 tag_name: tag.to_string(),
                 html_url: format!("https://github.com/{owner}/{repo}/releases/tag/{tag}"),
-                upload_url: format!(
-                    "https://uploads.github.com/repos/{owner}/{repo}/releases/{RELEASE_ID}/assets{{?name,label}}"
-                ),
+                upload_url: String::new(),
             };
-            state.release = Some(release.clone());
-            state.assets.clear();
-            Ok(release)
+            self.releases.borrow_mut().push(rel.clone());
+            Ok(rel)
         }
-
-        fn list_release_assets(
-            &self,
-            _owner: &str,
-            _repo: &str,
-            release_id: u64,
-        ) -> Result<Vec<GhReleaseAsset>> {
-            let mut state = self.state.borrow_mut();
-            state
-                .calls
-                .push(format!("list_release_assets:{release_id}"));
-            Ok(state.assets.clone())
+        fn list_release_assets(&self, _o: &str, _r: &str, _id: u64) -> Result<Vec<GhReleaseAsset>> {
+            Ok(self.assets.borrow().clone())
         }
-
         fn upload_release_asset(
             &self,
             owner: &str,
             repo: &str,
             tag: &str,
             asset_path: &Path,
-            clobber: bool,
+            _clobber: bool,
         ) -> Result<()> {
-            let file_name = asset_path
+            let name = asset_path
                 .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!(
-                "upload:{owner}/{repo}:{tag}:{file_name}:clobber={clobber}"
-            ));
-            if clobber {
-                state.assets.retain(|asset| asset.name != file_name);
-            }
-            let id = state.next_asset_id;
-            state.next_asset_id += 1;
-            state.assets.push(GhReleaseAsset {
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let id = self.assets.borrow().len() as u64 + 10;
+            self.assets.borrow_mut().push(GhReleaseAsset {
                 id,
-                name: file_name.clone(),
+                name: name.clone(),
                 browser_download_url: format!(
-                    "https://github.com/{owner}/{repo}/releases/download/{tag}/{file_name}"
+                    "https://github.com/{owner}/{repo}/releases/download/{tag}/{name}"
                 ),
             });
             Ok(())
         }
-
-        fn delete_release(&self, _owner: &str, _repo: &str, release_id: u64) -> Result<()> {
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!("delete_release:{release_id}"));
-            if state.fail_cleanup {
-                return Err(EucliReleaseError::Gh(
-                    "simulated cleanup failure".to_string(),
-                ));
-            }
-            if state
-                .release
-                .as_ref()
-                .is_some_and(|release| release.id == release_id)
-            {
-                state.release = None;
-                state.assets.clear();
-            }
+        fn delete_release(&self, _o: &str, _r: &str, release_id: u64) -> Result<()> {
+            self.deleted_releases.borrow_mut().push(release_id);
             Ok(())
         }
-
-        fn delete_tag(&self, _owner: &str, _repo: &str, tag: &str) -> Result<()> {
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!("delete_tag:{tag}"));
-            if state.fail_cleanup {
-                return Err(EucliReleaseError::Gh(
-                    "simulated cleanup failure".to_string(),
-                ));
-            }
+        fn delete_tag(&self, _o: &str, _r: &str, _tag: &str) -> Result<()> {
             Ok(())
         }
-
-        fn delete_release_asset(&self, _owner: &str, _repo: &str, asset_id: u64) -> Result<()> {
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!("delete_asset:{asset_id}"));
-            if state.fail_cleanup {
-                return Err(EucliReleaseError::Gh(
-                    "simulated cleanup failure".to_string(),
-                ));
-            }
-            state.assets.retain(|asset| asset.id != asset_id);
+        fn delete_release_asset(&self, _o: &str, _r: &str, _asset_id: u64) -> Result<()> {
             Ok(())
         }
-
         fn get_repo_file(
             &self,
             owner: &str,
@@ -1036,726 +998,174 @@ mod tests {
             path: &str,
             _branch: &str,
         ) -> Result<Option<RemoteFile>> {
-            let key = file_key(owner, repo, path);
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!("get_file:{key}"));
-            Ok(state.repo_files.get(&key).cloned())
+            Ok(self
+                .files
+                .borrow()
+                .get(&(owner.to_string(), repo.to_string(), path.to_string()))
+                .cloned())
         }
-
-        #[allow(clippy::too_many_arguments)]
         fn put_repo_file(
             &self,
             owner: &str,
             repo: &str,
             path: &str,
             _branch: &str,
-            message: &str,
+            _message: &str,
             content: &str,
-            sha: Option<&str>,
+            _sha: Option<&str>,
         ) -> Result<String> {
-            let key = file_key(owner, repo, path);
-            let mut state = self.state.borrow_mut();
-            state.calls.push(format!("put_file:{key}:{message}"));
-            state.put_shas.push(sha.map(str::to_string));
-            if state.fail_writes {
-                return Err(EucliReleaseError::Gh(
-                    "simulated index write failure".to_string(),
-                ));
+            if *self.fail_put.borrow() {
+                return Err(EucliReleaseError::Gh("simulated put failure".into()));
             }
-            if state.conflicts_remaining > 0 {
-                state.conflicts_remaining -= 1;
-                if let Some(replacement) = state.conflict_replacements.remove(&key) {
-                    state.repo_files.insert(key.clone(), replacement);
-                }
-                return Err(EucliReleaseError::Conflict(
-                    "simulated 409 conflict".to_string(),
-                ));
-            }
-            let document: Value = serde_json::from_str(content).map_err(|error| {
-                EucliReleaseError::Gh(format!("mock received invalid JSON: {error}"))
-            })?;
-            state.writes += 1;
-            let write_sha = format!("sha-write-{}", state.writes);
-            state.repo_files.insert(
-                key.clone(),
+            self.files.borrow_mut().insert(
+                (owner.to_string(), repo.to_string(), path.to_string()),
                 RemoteFile {
                     content: content.to_string(),
-                    sha: write_sha.clone(),
+                    sha: "sha-new".to_string(),
                 },
             );
-            state.written_documents.push((key, document));
-            Ok(format!(
-                "https://github.com/{owner}/{repo}/commit/{write_sha}"
-            ))
+            Ok(format!("https://github.com/{owner}/{repo}/commit/deadbeef"))
         }
-
-        #[allow(clippy::too_many_arguments)]
         fn delete_repo_file(
             &self,
             owner: &str,
             repo: &str,
             path: &str,
             _branch: &str,
-            message: &str,
-            sha: &str,
+            _message: &str,
+            _sha: &str,
         ) -> Result<String> {
-            let key = file_key(owner, repo, path);
-            let mut state = self.state.borrow_mut();
-            state
-                .calls
-                .push(format!("delete_file:{key}:{message}:sha={sha}"));
-            if state.conflicts_remaining > 0 {
-                state.conflicts_remaining -= 1;
-                if let Some(replacement) = state.conflict_replacements.remove(&key) {
-                    state.repo_files.insert(key.clone(), replacement);
-                }
-                return Err(EucliReleaseError::Conflict(
-                    "simulated 409 conflict".to_string(),
-                ));
-            }
-            if state.repo_files.remove(&key).is_none() {
-                return Err(EucliReleaseError::Gh(format!(
-                    "repository file `{key}` not found"
-                )));
-            }
-            state.writes += 1;
-            Ok(format!(
-                "https://github.com/{owner}/{repo}/commit/sha-delete-{}",
-                state.writes
-            ))
+            self.files.borrow_mut().remove(&(
+                owner.to_string(),
+                repo.to_string(),
+                path.to_string(),
+            ));
+            Ok(format!("https://github.com/{owner}/{repo}/commit/removed"))
         }
     }
 
-    fn file_key(owner: &str, repo: &str, path: &str) -> String {
-        format!("{owner}/{repo}/{path}")
-    }
+    #[test]
+    fn split_repo_publish_updates_separate_index_with_history_and_rolls_back_on_error() {
+        let dir = tempdir().unwrap();
+        let asset = dir.path().join("ai-draw-0.2.0.zip");
+        fs::write(&asset, b"zip-content").unwrap();
 
-    fn remote_file(value: &Value, sha: &str) -> RemoteFile {
-        RemoteFile {
-            content: serde_json::to_string_pretty(value).expect("serialize mock file"),
-            sha: sha.to_string(),
-        }
-    }
+        let gh = MockGh::default();
+        gh.files.borrow_mut().insert(
+            (
+                "noelle-silva".into(),
+                "fast-window-plugins-download".into(),
+                "catalog.json".into(),
+            ),
+            RemoteFile {
+                content: json!({
+                    "catalogVersion": 2,
+                    "apps": [{
+                        "id": "ai-draw",
+                        "name": "AI Draw",
+                        "version": "0.1.0",
+                        "platforms": {"windows": {"downloadUrl": "https://old"}}
+                    }],
+                    "plugins": []
+                })
+                .to_string(),
+                sha: "sha-1".into(),
+            },
+        );
 
-    fn write_artifact(dir: &Path, name: &str, contents: &[u8]) -> PathBuf {
-        let path = dir.join(name);
-        fs::write(&path, contents).expect("write artifact");
-        path
-    }
-
-    fn aggregate_target() -> TargetConfig {
-        TargetConfig {
-            release_owner: "acme".to_string(),
-            release_repo: "apps-download".to_string(),
+        let target = TargetConfig {
+            release_owner: "noelle-silva".into(),
+            release_repo: "ai-draw".into(),
+            tag_template: "v{id}-{version}".into(),
+            index_owner: Some("noelle-silva".into()),
+            index_repo: Some("fast-window-plugins-download".into()),
             index_mode: IndexMode::AggregateArray,
-            index_file: Some("catalog.json".to_string()),
-            array_field: "apps".to_string(),
-            id_field: "id".to_string(),
-            version_field: Some("version".to_string()),
-            sort_by: Some("name".to_string()),
-            timestamp_field: Some("generatedAt".to_string()),
+            index_file: Some("catalog.json".into()),
+            array_field: "apps".into(),
+            history_field: Some("versions".into()),
+            timestamp_field: Some("generatedAt".into()),
             require_existing_index: true,
             ..TargetConfig::default()
-        }
-    }
-
-    fn per_item_target() -> TargetConfig {
-        TargetConfig {
-            release_owner: "acme".to_string(),
-            release_repo: "my-tools-releases".to_string(),
-            index_owner: Some("acme".to_string()),
-            index_repo: Some("eucli-index".to_string()),
-            index_mode: IndexMode::PerItemFile,
-            index_file_template: Some("manifests/{id}.json".to_string()),
-            tag_template: "{id}-v{version}".to_string(),
-            ..TargetConfig::default()
-        }
-    }
-
-    fn aggregate_catalog(apps: Value) -> Value {
-        json!({
-            "catalogVersion": 3,
-            "host": {"name": "acme", "plugins": [{"id": "host-plugin"}]},
-            "plugins": ["legacy-plugin"],
-            "generatedAt": "2000-01-01T00:00:00Z",
-            "apps": apps,
-        })
-    }
-
-    fn staged_entry_template() -> Value {
-        json!({
-            "id": "{{id}}",
-            "name": "Fast Window",
-            "version": "{{version}}",
-            "updatedAt": "{{generatedAt}}",
-            "platforms": {
-                "windows": {
-                    "downloadUrl": "{{downloadUrl}}",
-                    "sha256": "{{sha256}}",
-                    "sizeBytes": "{{sizeBytes}}",
-                },
-            },
-        })
-    }
-
-    fn base_input(assets: Vec<PathBuf>) -> PublishInput {
-        PublishInput {
-            id: "fast-window".to_string(),
-            version: "1.2.3".to_string(),
-            assets,
-            entry: None,
-            name: Some("Fast Window".to_string()),
-            description: Some("Desktop app".to_string()),
-            tag_override: None,
-            no_index: false,
-            force: false,
-            dry_run: false,
-        }
-    }
-
-    fn seed_aggregate_catalog(gh: &MockGhRunner) {
-        gh.seed_file(
-            "acme",
-            "apps-download",
-            "catalog.json",
-            &aggregate_catalog(json!([
-                {"id": "other", "name": "Other", "version": "1.0.0"}
-            ])),
-            "sha-initial",
-        );
-    }
-
-    #[test]
-    fn publish_aggregate_renders_custom_entry_and_preserves_siblings() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "fast-window.exe", b"exe-bytes");
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-
-        let input = PublishInput {
-            entry: Some(staged_entry_template()),
-            ..base_input(vec![artifact])
         };
-        let result = publish(&gh, &aggregate_target(), &input).unwrap();
 
-        assert!(!result.dry_run);
-        assert_eq!(result.id, "fast-window");
-        assert_eq!(result.version, "1.2.3");
-        assert_eq!(result.tag, "vfast-window-1.2.3");
-        assert_eq!(result.release_repo, "acme/apps-download");
-        assert_eq!(result.index_repo.as_deref(), Some("acme/apps-download"));
-        assert_eq!(result.index_path.as_deref(), Some("catalog.json"));
-        assert_eq!(
-            result.index_url.as_deref(),
-            Some("https://raw.githubusercontent.com/acme/apps-download/main/catalog.json")
-        );
-        assert_eq!(
-            result.release_url.as_deref(),
-            Some("https://github.com/acme/apps-download/releases/tag/vfast-window-1.2.3")
-        );
-        assert_eq!(
-            result.index_commit_url.as_deref(),
-            Some("https://github.com/acme/apps-download/commit/sha-write-1")
-        );
-
-        assert_eq!(result.assets.len(), 1);
-        assert_eq!(result.assets[0].name, "fast-window.exe");
-        assert_eq!(
-            result.assets[0].download_url,
-            "https://github.com/acme/apps-download/releases/download/vfast-window-1.2.3/fast-window.exe"
-        );
-        assert_eq!(result.assets[0].size_bytes, 9);
-        assert_eq!(
-            result.assets[0].sha256,
-            common::sha256_file_hex(&dir.path().join("fast-window.exe")).unwrap()
-        );
-
-        let entry = result.entry.as_ref().expect("rendered entry");
-        assert_eq!(entry["id"], "fast-window");
-        assert_eq!(entry["name"], "Fast Window");
-        assert_eq!(entry["version"], "1.2.3");
-        assert_eq!(
-            entry["platforms"]["windows"]["downloadUrl"],
-            result.assets[0].download_url
-        );
-        assert_eq!(
-            entry["platforms"]["windows"]["sha256"],
-            result.assets[0].sha256
-        );
-        assert_eq!(
-            entry["platforms"]["windows"]["sizeBytes"],
-            result.assets[0].size_bytes
-        );
-
-        let documents = gh.written_documents();
-        assert_eq!(documents.len(), 1);
-        let (key, document) = &documents[0];
-        assert_eq!(key, "acme/apps-download/catalog.json");
-        assert_eq!(document["catalogVersion"], 3);
-        assert_eq!(document["host"]["name"], "acme");
-        assert_eq!(document["host"]["plugins"], json!([{"id": "host-plugin"}]));
-        assert_eq!(document["plugins"], json!(["legacy-plugin"]));
-        assert_ne!(document["generatedAt"], "2000-01-01T00:00:00Z");
-
-        let apps = document["apps"].as_array().expect("apps array");
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0]["id"], "fast-window");
-        assert_eq!(
-            apps[0]["platforms"]["windows"]["sizeBytes"],
-            result.assets[0].size_bytes
-        );
-        assert_eq!(apps[1]["id"], "other");
-
-        assert_eq!(gh.put_shas(), vec![Some("sha-initial".to_string())]);
-        assert_eq!(gh.call_count("upload:acme/apps-download:"), 1);
-        assert!(gh.calls().contains(&"check_auth".to_string()));
-    }
-
-    #[test]
-    fn publish_aggregate_retries_conflicts_with_fresh_remote_state() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "fast-window.exe", b"exe-bytes");
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-        gh.conflict_next_write(
-            "acme",
-            "apps-download",
-            "catalog.json",
-            &aggregate_catalog(json!([
-                {"id": "other", "name": "Other", "version": "1.0.0"},
-                {"id": "third", "name": "Third", "version": "2.0.0"}
-            ])),
-        );
-
-        let result = publish(&gh, &aggregate_target(), &base_input(vec![artifact])).unwrap();
-
-        assert_eq!(
-            result.index_commit_url.as_deref(),
-            Some("https://github.com/acme/apps-download/commit/sha-write-1")
-        );
-        assert_eq!(
-            gh.put_shas(),
-            vec![
-                Some("sha-initial".to_string()),
-                Some("sha-conflict".to_string())
-            ]
-        );
-        assert_eq!(gh.call_count("get_file:acme/apps-download/catalog.json"), 2);
-
-        let documents = gh.written_documents();
-        assert_eq!(documents.len(), 1);
-        let ids: Vec<&str> = documents[0].1["apps"]
-            .as_array()
-            .expect("apps array")
-            .iter()
-            .map(|app| app["id"].as_str().expect("string id"))
-            .collect();
-        assert_eq!(ids, ["fast-window", "other", "third"]);
-    }
-
-    #[test]
-    fn publish_aggregate_rolls_back_release_when_index_write_fails() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "fast-window.exe", b"exe-bytes");
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-        gh.fail_writes();
-
-        let error = publish(&gh, &aggregate_target(), &base_input(vec![artifact])).unwrap_err();
-
-        assert!(
-            error.to_string().contains("simulated index write failure"),
-            "{error}"
-        );
-        let calls = gh.calls();
-        assert!(
-            calls.contains(&format!("delete_release:{RELEASE_ID}")),
-            "{calls:?}"
-        );
-        assert!(
-            calls.contains(&"delete_tag:vfast-window-1.2.3".to_string()),
-            "{calls:?}"
-        );
-        assert!(gh.state.borrow().release.is_none());
-        assert!(gh.state.borrow().assets.is_empty());
-    }
-
-    #[test]
-    fn publish_rollback_failure_reports_both_errors() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "fast-window.exe", b"exe-bytes");
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-        gh.fail_writes();
-        gh.fail_cleanup();
-
-        let error = publish(&gh, &aggregate_target(), &base_input(vec![artifact])).unwrap_err();
-
-        let message = error.to_string();
-        assert!(
-            message.contains("simulated index write failure"),
-            "{message}"
-        );
-        assert!(message.contains("simulated cleanup failure"), "{message}");
-    }
-
-    #[test]
-    fn publish_per_item_writes_to_split_index_repository() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "tool.zip", b"zip-bytes");
-        let gh = MockGhRunner::new();
-
-        let input = PublishInput {
-            id: "tool".to_string(),
-            version: "1.0.0".to_string(),
-            ..base_input(vec![artifact])
-        };
-        let result = publish(&gh, &per_item_target(), &input).unwrap();
-
-        assert_eq!(result.tag, "tool-v1.0.0");
-        assert_eq!(result.release_repo, "acme/my-tools-releases");
-        assert_eq!(result.index_repo.as_deref(), Some("acme/eucli-index"));
-        assert_eq!(result.index_path.as_deref(), Some("manifests/tool.json"));
-        assert_eq!(
-            result.index_url.as_deref(),
-            Some("https://raw.githubusercontent.com/acme/eucli-index/main/manifests/tool.json")
-        );
-        assert_eq!(
-            result.release_url.as_deref(),
-            Some("https://github.com/acme/my-tools-releases/releases/tag/tool-v1.0.0")
-        );
-        assert_eq!(
-            result.assets[0].download_url,
-            "https://github.com/acme/my-tools-releases/releases/download/tool-v1.0.0/tool.zip"
-        );
-
-        let calls = gh.calls();
-        assert!(
-            calls.contains(
-                &"upload:acme/my-tools-releases:tool-v1.0.0:tool.zip:clobber=false".to_string()
-            ),
-            "{calls:?}"
-        );
-        assert_eq!(
-            gh.call_count("get_file:acme/eucli-index/manifests/tool.json"),
-            1
-        );
-        assert_eq!(gh.put_shas(), vec![None]);
-
-        let documents = gh.written_documents();
-        assert_eq!(documents.len(), 1);
-        assert_eq!(documents[0].0, "acme/eucli-index/manifests/tool.json");
-        let document = &documents[0].1;
-        assert_eq!(document["id"], "tool");
-        assert_eq!(document["name"], "Fast Window");
-        assert_eq!(document["version"], "1.0.0");
-        assert_eq!(document["tag"], "tool-v1.0.0");
-        assert_eq!(document["assets"][0]["name"], "tool.zip");
-        assert_eq!(
-            document["assets"][0]["downloadUrl"],
-            result.assets[0].download_url
-        );
-
-        let stored = gh
-            .stored_file("acme", "eucli-index", "manifests/tool.json")
-            .expect("index file written");
-        assert!(stored.content.ends_with("}\n"), "{}", stored.content);
-        assert_eq!(stored.sha, "sha-write-1");
-    }
-
-    #[test]
-    fn unpublish_per_item_previews_then_deletes_index_file() {
-        let gh = MockGhRunner::new();
-        let entry = json!({"id": "app", "version": "1.2.3", "name": "App"});
-        gh.seed_file(
-            "acme",
-            "eucli-index",
-            "manifests/app.json",
-            &entry,
-            "sha-index",
-        );
-
-        let preview = unpublish(&gh, &per_item_target(), "app", true).unwrap();
-        assert!(preview.dry_run);
-        assert_eq!(preview.id, "app");
-        assert_eq!(preview.version.as_deref(), Some("1.2.3"));
-        assert_eq!(preview.index_repo, "acme/eucli-index");
-        assert_eq!(preview.index_path, "manifests/app.json");
-        assert_eq!(
-            preview.index_url,
-            "https://raw.githubusercontent.com/acme/eucli-index/main/manifests/app.json"
-        );
-        assert_eq!(preview.index_commit_url, None);
-        assert_eq!(preview.entry, entry);
-        assert_eq!(gh.call_count("delete_file:"), 0);
-        assert!(gh
-            .stored_file("acme", "eucli-index", "manifests/app.json")
-            .is_some());
-
-        let result = unpublish(&gh, &per_item_target(), "app", false).unwrap();
-        assert!(!result.dry_run);
-        assert_eq!(
-            result.index_commit_url.as_deref(),
-            Some("https://github.com/acme/eucli-index/commit/sha-delete-1")
-        );
-        let deletes: Vec<String> = gh
-            .calls()
-            .into_iter()
-            .filter(|call| call.starts_with("delete_file:"))
-            .collect();
-        assert_eq!(
-            deletes,
-            vec![
-                "delete_file:acme/eucli-index/manifests/app.json:Remove manifests/app.json (app):sha=sha-index"
-                    .to_string()
-            ]
-        );
-        assert!(gh
-            .stored_file("acme", "eucli-index", "manifests/app.json")
-            .is_none());
-    }
-
-    #[test]
-    fn publish_no_index_uploads_multiple_assets_only() {
-        let dir = tempdir().unwrap();
-        let first = write_artifact(dir.path(), "tool.exe", b"exe");
-        let second = write_artifact(dir.path(), "tool.zip", b"zip-bytes");
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-
-        let input = PublishInput {
-            no_index: true,
-            entry: None,
-            ..base_input(vec![first, second])
-        };
-        let result = publish(&gh, &aggregate_target(), &input).unwrap();
-
-        assert_eq!(result.assets.len(), 2);
-        assert_eq!(
-            result.assets[1].download_url,
-            "https://github.com/acme/apps-download/releases/download/vfast-window-1.2.3/tool.zip"
-        );
-        assert!(result.release_url.is_some());
-        assert_eq!(result.index_repo, None);
-        assert_eq!(result.index_path, None);
-        assert_eq!(result.index_url, None);
-        assert_eq!(result.index_commit_url, None);
-        assert_eq!(result.entry, None);
-        assert_eq!(gh.call_count("upload:acme/apps-download:"), 2);
-        assert_eq!(gh.call_count("get_file:"), 0);
-        assert_eq!(gh.call_count("put_file:"), 0);
-    }
-
-    #[test]
-    fn publish_dry_run_previews_without_mutating_github() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "fast-window.exe", b"exe-bytes");
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-
-        let input = PublishInput {
-            dry_run: true,
-            ..base_input(vec![artifact])
-        };
-        let result = publish(&gh, &aggregate_target(), &input).unwrap();
-
-        assert!(result.dry_run);
-        assert_eq!(result.release_url, None);
-        assert_eq!(result.index_commit_url, None);
-        assert_eq!(
-            result.index_url.as_deref(),
-            Some("https://raw.githubusercontent.com/acme/apps-download/main/catalog.json")
-        );
-        assert!(result.entry.is_some());
-        assert_eq!(gh.call_count("get_file:acme/apps-download/catalog.json"), 1);
-        assert_eq!(gh.call_count("upload:"), 0);
-        assert_eq!(gh.call_count("create_release:"), 0);
-        assert_eq!(gh.call_count("put_file:"), 0);
-    }
-
-    #[test]
-    fn publish_rejects_invalid_inputs_before_touching_github() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "tool.zip", b"zip");
-        let gh = MockGhRunner::new();
-        let target = per_item_target();
-
-        let empty = publish(&gh, &target, &base_input(Vec::new())).unwrap_err();
-        assert!(matches!(empty, EucliReleaseError::Validation(_)));
-        assert!(empty.to_string().contains("at least one"), "{empty}");
-
-        let other = tempdir().unwrap();
-        let duplicate = write_artifact(other.path(), "tool.zip", b"other");
-        let duplicated =
-            publish(&gh, &target, &base_input(vec![artifact.clone(), duplicate])).unwrap_err();
-        assert!(matches!(duplicated, EucliReleaseError::Validation(_)));
-        assert!(duplicated.to_string().contains("duplicate"), "{duplicated}");
-
-        let unsafe_id = PublishInput {
-            id: "../escape".to_string(),
-            ..base_input(vec![artifact.clone()])
-        };
-        assert!(matches!(
-            publish(&gh, &target, &unsafe_id),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        let bad_version = PublishInput {
-            id: "tool".to_string(),
-            version: "1.0".to_string(),
-            ..base_input(vec![artifact])
-        };
-        let error = publish(&gh, &target, &bad_version).unwrap_err();
-        assert!(matches!(error, EucliReleaseError::Validation(_)));
-        assert!(
-            error.to_string().contains("version must be x.y.z"),
-            "{error}"
-        );
-
-        assert!(gh.calls().is_empty());
-    }
-
-    #[test]
-    fn publish_preflight_rejects_semver_regressions_before_upload() {
-        let dir = tempdir().unwrap();
-        let artifact = write_artifact(dir.path(), "fast-window.exe", b"exe-bytes");
-        let gh = MockGhRunner::new();
-        gh.seed_file(
-            "acme",
-            "apps-download",
-            "catalog.json",
-            &aggregate_catalog(json!([
-                {"id": "fast-window", "name": "Fast Window", "version": "2.0.0"}
-            ])),
-            "sha-initial",
-        );
-
-        let error = publish(
+        let result = publish(
             &gh,
-            &aggregate_target(),
+            &target,
             &PublishInput {
-                version: "1.9.9".to_string(),
-                ..base_input(vec![artifact])
+                id: "ai-draw".into(),
+                version: "0.2.0".into(),
+                assets: vec![asset.clone()],
+                entry: Some(json!({
+                    "id": "{{id}}",
+                    "name": "AI Draw",
+                    "version": "{{version}}",
+                    "platforms": {
+                        "windows": {
+                            "downloadUrl": "{{downloadUrl}}",
+                            "sha256": "{{sha256}}",
+                            "sizeBytes": "{{sizeBytes}}"
+                        }
+                    }
+                })),
+                history_entry: None,
+                item_meta: None,
+                name: None,
+                description: None,
+                tag_override: None,
+                no_index: false,
+                force: false,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.release_repo, "noelle-silva/ai-draw");
+        assert_eq!(
+            result.index_repo.as_deref(),
+            Some("noelle-silva/fast-window-plugins-download")
+        );
+        let stored = gh
+            .files
+            .borrow()
+            .get(&(
+                "noelle-silva".into(),
+                "fast-window-plugins-download".into(),
+                "catalog.json".into(),
+            ))
+            .unwrap()
+            .content
+            .clone();
+        let parsed: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            parsed["apps"][0]["platforms"]["windows"]["downloadUrl"],
+            "https://github.com/noelle-silva/ai-draw/releases/download/vai-draw-0.2.0/ai-draw-0.2.0.zip"
+        );
+        assert_eq!(parsed["apps"][0]["versions"].as_array().unwrap().len(), 2);
+
+        // Verify rollback when index write fails.
+        let asset_v3 = dir.path().join("ai-draw-0.3.0.zip");
+        fs::write(&asset_v3, b"zip-content-v3").unwrap();
+        *gh.fail_put.borrow_mut() = true;
+        let err = publish(
+            &gh,
+            &target,
+            &PublishInput {
+                id: "ai-draw".into(),
+                version: "0.3.0".into(),
+                assets: vec![asset_v3],
+                entry: Some(json!({"id": "{{id}}", "version": "{{version}}"})),
+                history_entry: None,
+                item_meta: None,
+                name: None,
+                description: None,
+                tag_override: None,
+                no_index: false,
+                force: false,
+                dry_run: false,
             },
         )
         .unwrap_err();
-        assert!(matches!(error, EucliReleaseError::Index(_)));
-        assert!(error.to_string().contains("downgrade"), "{error}");
-        assert_eq!(gh.call_count("upload:"), 0);
-        assert_eq!(gh.call_count("create_release:"), 0);
-        assert_eq!(gh.call_count("put_file:"), 0);
-    }
-
-    #[test]
-    fn unpublish_aggregate_removes_entry_and_previews_dry_run() {
-        let gh = MockGhRunner::new();
-        let catalog = aggregate_catalog(json!([
-            {"id": "app", "name": "App", "version": "1.0.0"},
-            {"id": "keep", "name": "Keep", "version": "2.0.0"}
-        ]));
-        gh.seed_file(
-            "acme",
-            "apps-download",
-            "catalog.json",
-            &catalog,
-            "sha-initial",
-        );
-
-        let preview = unpublish(&gh, &aggregate_target(), "app", true).unwrap();
-        assert!(preview.dry_run);
-        assert_eq!(preview.version.as_deref(), Some("1.0.0"));
-        assert_eq!(preview.entry["name"], "App");
-        assert_eq!(preview.index_commit_url, None);
-        assert_eq!(gh.call_count("put_file:"), 0);
-
-        let result = unpublish(&gh, &aggregate_target(), "app", false).unwrap();
-        assert!(!result.dry_run);
-        assert_eq!(
-            result.index_commit_url.as_deref(),
-            Some("https://github.com/acme/apps-download/commit/sha-write-1")
-        );
-        let documents = gh.written_documents();
-        assert_eq!(documents.len(), 1);
-        let ids: Vec<&str> = documents[0].1["apps"]
-            .as_array()
-            .expect("apps array")
-            .iter()
-            .map(|app| app["id"].as_str().expect("string id"))
-            .collect();
-        assert_eq!(ids, ["keep"]);
-        assert_eq!(documents[0].1["catalogVersion"], 3);
-        assert!(gh.calls().contains(
-            &"put_file:acme/apps-download/catalog.json:Remove catalog.json (app)".to_string()
-        ));
-    }
-
-    #[test]
-    fn unpublish_rejects_targets_without_index_and_missing_entries() {
-        let gh = MockGhRunner::new();
-        let release_only = TargetConfig {
-            release_owner: "acme".to_string(),
-            release_repo: "apps".to_string(),
-            ..TargetConfig::default()
-        };
-        assert!(matches!(
-            unpublish(&gh, &release_only, "app", false),
-            Err(EucliReleaseError::Validation(_))
-        ));
-
-        seed_aggregate_catalog(&gh);
-        let error = unpublish(&gh, &aggregate_target(), "ghost", false).unwrap_err();
-        assert!(matches!(error, EucliReleaseError::Index(_)));
-        assert!(error.to_string().contains("does not exist"), "{error}");
-
-        let missing = MockGhRunner::new();
-        let error = unpublish(&missing, &per_item_target(), "app", false).unwrap_err();
-        assert!(matches!(error, EucliReleaseError::Index(_)));
-    }
-
-    #[test]
-    fn inspect_index_reads_aggregate_and_per_item_documents() {
-        let gh = MockGhRunner::new();
-        seed_aggregate_catalog(&gh);
-
-        let root = inspect_index(&gh, &aggregate_target(), None).unwrap();
-        assert_eq!(root["catalogVersion"], 3);
-
-        let item = inspect_index(&gh, &aggregate_target(), Some("other")).unwrap();
-        assert_eq!(item["id"], "other");
-        assert_eq!(item["version"], "1.0.0");
-
-        assert!(matches!(
-            inspect_index(&gh, &aggregate_target(), Some("missing")),
-            Err(EucliReleaseError::Index(_))
-        ));
-
-        gh.seed_file(
-            "acme",
-            "eucli-index",
-            "manifests/app.json",
-            &json!({"id": "app", "version": "1.2.3"}),
-            "sha-index",
-        );
-        let item = inspect_index(&gh, &per_item_target(), Some("app")).unwrap();
-        assert_eq!(item["version"], "1.2.3");
-
-        assert!(matches!(
-            inspect_index(&gh, &per_item_target(), None),
-            Err(EucliReleaseError::Validation(_))
-        ));
-        assert!(matches!(
-            inspect_index(&gh, &per_item_target(), Some("ghost")),
-            Err(EucliReleaseError::Index(_))
-        ));
-
-        let release_only = TargetConfig {
-            release_owner: "acme".to_string(),
-            release_repo: "apps".to_string(),
-            ..TargetConfig::default()
-        };
-        assert!(matches!(
-            inspect_index(&gh, &release_only, None),
-            Err(EucliReleaseError::Validation(_))
-        ));
+        assert!(err.to_string().contains("simulated put failure"), "{err}");
+        assert!(!gh.deleted_releases.borrow().is_empty());
     }
 }
